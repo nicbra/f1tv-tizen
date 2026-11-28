@@ -22,18 +22,26 @@
  * See fonts/NotoSans-NOTICE.txt and fonts/NotoSans-OFL.txt. */
 @font-face { font-family: 'Noto Sans Subtitle'; src: url('../fonts/NotoSans-Subtitle-Medium.woff2') format('woff2');
   font-weight: 500; font-style: normal; font-stretch: 95%; }
-/* F1's own palette, as in F1 TV's apps: carbon black, its greys, red. */
+
+/*
+ * Layered midnight slate: the page, raised surfaces, and a lighter one for what has the focus. Only plain CSS that
+ * Chromium 63 (Tizen 5) draws: rgba() rather than #rrggbbaa, no gap, inset, clamp() or backdrop-filter.
+ */
 :root {
-  --bg: #15151e;
-  --surface: #313139;                     /* rows, tiles, buttons */
-  --surface-a: rgba(49, 49, 57, 0.85);    /* the same over pictures */
-  --line: #38383f;
-  --grey: #77777d;
-  --muted: #adadb1;
+  --bg: #0c1220;
+  --surface: #151f33;                     /* rows, tiles, cards */
+  --surface-a: rgba(18, 27, 45, 0.90);    /* the same over video or artwork */
+  --surface-hi: #21304d;                  /* raised: active pills, secondary buttons */
+  --focus-muted: rgba(255, 255, 255, 0.78); /* secondary text on a focused row */
+  --line: rgba(185, 208, 245, 0.11);
+  --grey: #63728c;
+  --muted: #98a8c4;
   --text: #ffffff;
-  --red: #e10600;
+  --red: #e10600;                         /* signal only: LIVE, progress, the main action */
+  --live-text: #ff5c52;                   /* "Live" beside the seek bar: red, readable over video */
+  --live-go: #a9c8ff;                     /* "Watch live" when behind */
   --focus: #ffffff;
-  --overlay: rgba(21, 21, 30, 0.92);      /* carbon black over video */
+  --overlay: rgba(12, 18, 32, 0.94);      /* midnight slate over video */
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -52,8 +60,17 @@ html, body {
 .small { font-size: 22px; }
 .screen { position: absolute; top: 0; left: 0; right: 0; bottom: 0; width: 1920px; height: 1080px; }
 
-.brand { font-weight: 900; font-style: italic; font-size: 44px; letter-spacing: -1px; color: var(--red); }
+.brand { font-weight: 900; font-style: italic; font-size: 44px; letter-spacing: -1px; color: var(--red); white-space: nowrap; }
 .brand span { color: var(--text); margin-left: 4px; }
+
+/* Remote keys in hints, as keycaps that read from across the room: words (OK) or rounded-stroke icons (js iconSvg). */
+.kbd { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle;
+  padding: 0; margin: 0 6px 0 0; background: transparent; border: none; color: rgba(255, 255, 255, 0.9);
+  font-size: 0.82em; font-weight: 700; line-height: 1; text-align: center; white-space: nowrap; text-transform: uppercase; }
+.kbd-ico { display: block; width: 18px; height: 18px; flex: none; }
+.kbd-ico + .kbd-ico { margin-left: 2px; }
+.hint-sep { display: inline-block; margin: 0 16px; color: var(--grey); }
+.hint-item { white-space: nowrap; }   /* a key and what it does never part at a line break */
 
 /* Start */
 /* The spinner sits in the exact centre, as on the shell's splash (shell/boot.html), so the hand-over doesn't jump.
@@ -63,68 +80,149 @@ html, body {
 .start-box .brand .brand-tv { font-size: 64px; }
 
 /* Login */
-#screen-login { display: flex; align-items: center; justify-content: center; }
+#screen-login { display: flex; align-items: center; justify-content: center; background: var(--bg); }
 .login-box { width: 1100px; text-align: center; }
 .login-box h1 { font-size: 56px; margin: 30px 0 20px; }
 .login-box p { line-height: 1.5; }
 .pair-row { display: flex; align-items: center; justify-content: center; margin: 40px 0; }
-.pair-qr { background: #fff; padding: 18px; margin-right: 70px; line-height: 0; }
+.pair-qr { background: #fff; padding: 18px; margin-right: 70px; line-height: 0; border-radius: 10px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6); }
 .pair-qr img { width: 300px; height: 300px; image-rendering: pixelated; }
 .pair-steps { text-align: left; }
-.pair-code { font-size: 110px; font-weight: 800; letter-spacing: 20px; color: var(--text); }
+.pair-code { font-size: 110px; font-weight: 800; letter-spacing: 20px; color: var(--text); font-variant-numeric: tabular-nums; }
 .pair-steps p { max-width: 560px; margin-top: 16px; }
 .login-actions { margin-top: 40px; display: flex; justify-content: center; }
 .login-actions .btn { margin: 0 12px; }
 
-.btn { padding: 18px 40px; border-radius: 999px; background: var(--surface); color: var(--text);
-  font-size: 28px; border: 3px solid transparent; }
-.btn.focused { border-color: var(--focus); background: var(--red); }
+.btn { padding: 18px 40px; border-radius: 999px; background: var(--surface-hi); color: var(--text);
+  font-size: 28px; font-weight: 600; border: 3px solid transparent; transition: transform 0.08s ease-out; }
+.btn.focused { background: var(--red); border-color: #fff; box-shadow: 0 6px 24px rgba(225, 6, 0, 0.45); transform: scale(1.04); }
+
+/* Top bar: one for the menu's pages (Home, Schedule, Standings, Archive, ..., the account), on a solid page. */
+.topbar { position: absolute; top: 0; left: 0; width: 1920px; z-index: 15; height: 110px; padding: 0 80px; display: flex; align-items: center;
+  background: var(--bg); }
+.topbar .brand { margin-right: 40px; flex-shrink: 0; }
+/* Flat tabs of one height with their words centred by flex (block padding and line boxes left them a few px low). */
+.topnav { display: flex; flex: 1; align-items: center; }
+.topnav .nav-item { display: inline-flex; align-items: center; justify-content: center; height: 52px; margin-right: 10px; padding: 0 18px;
+  background: transparent; border: none; border-bottom: 3px solid transparent; border-radius: 0; color: var(--muted); line-height: 1;
+  white-space: nowrap; font-weight: 600; }
+.topnav .nav-item.active { color: #ffffff; background: transparent; border-bottom-color: var(--red); }
+.topnav .nav-item.focused { color: #ffffff; background: rgba(255, 255, 255, 0.08); border-radius: 5px 5px 0 0; border-bottom-color: #ffffff; }
 
 /* Browse */
-.topbar { height: 110px; padding: 0 80px; display: flex; align-items: center; }
-.topbar .brand { margin-right: 40px; flex-shrink: 0; white-space: nowrap; }
-.topnav { display: flex; flex: 1; }
-.topnav .nav-item { margin-right: 8px; padding: 12px 24px; border-radius: 999px; color: var(--muted); border: 3px solid transparent;
-  white-space: nowrap; }
-.topnav .nav-item.active { color: var(--text); background: var(--surface); }
-.topnav .nav-item.focused { border-color: var(--focus); color: var(--text); }
-.clock { color: var(--muted); font-size: 28px; margin-left: 30px; }
+#screen-browse { overflow: hidden; }
+.clock { color: var(--muted); font-size: 28px; margin-left: 30px; font-variant-numeric: tabular-nums; font-weight: 600; }
 .topnav .nav-item.account { margin-left: auto; color: var(--text); }
-.topnav .nav-item.account:before { content: ''; display: inline-block; width: 14px; height: 14px; border-radius: 50%;
-  background: var(--red); margin-right: 12px; }
-.page-title { padding: 0 80px; font-size: 40px; height: 60px; }
+/* A monogram ring for the profile: a red dot in the header only ever means something is live. */
+.topnav .nav-item.account:before { content: attr(data-initial); display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; line-height: 1; flex: none; border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.5); background: rgba(255, 255, 255, 0.12); margin-right: 12px;
+  font-size: 18px; font-weight: 700; text-transform: uppercase; }
+/* A page opened from a tile (no top bar): its title at the top. */
+.page-title { position: absolute; top: 70px; left: 0; right: 0; z-index: 3; padding: 0 80px; font-size: 44px; height: 60px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.rails { position: absolute; top: 180px; left: 0; right: 0; bottom: 0; overflow: hidden; }
-.rails-inner { transition: transform 0.2s ease-out; }
-.rail { margin-bottom: 36px; }
-.rail-title { padding: 0 80px; font-size: 30px; margin-bottom: 14px; color: var(--text); }
-.rail-track { padding: 6px 80px; white-space: nowrap; transition: transform 0.2s ease-out; }
+/* The focused tile's showcase under the top bar of the root pages (Home and the menu's pages): its words on the left,
+   its artwork in a clean 16:9 frame on the right (spoiler-free blur stays inside the frame). */
+.browse-hero { position: absolute; top: 110px; left: 0; right: 0; height: 540px; z-index: 0; pointer-events: none; }
+.browse-hero-info { position: absolute; left: 80px; top: 34px; width: 820px; z-index: 2; }
+/* The right half of the screen (960 x 540, 16:9); the rails pass in front of its lower part. */
+.browse-hero-frame { position: absolute; right: 0; top: 0; width: 960px; height: 540px; border-radius: 6px 0 0 6px; overflow: hidden;
+  z-index: 1; background: var(--surface); border: none; }
+.browse-hero-frame:after { content: ''; position: absolute; left: 0; top: 0; right: 0; bottom: 0; pointer-events: none;
+  background: linear-gradient(to right, #0c1220, rgba(12, 18, 32, 0) 160px),
+    linear-gradient(to top, #0c1220, rgba(12, 18, 32, 0) 180px); }
+.browse-hero-art { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat;
+  transition: opacity 0.14s ease-out; }
+.browse-hero-art.spoiler { filter: blur(22px); transform: scale(1.12); }
+.browse-hero-meta { display: flex; align-items: center; height: 34px; font-size: 20px; color: var(--muted); font-weight: 600;
+  text-transform: uppercase; letter-spacing: 1.5px; white-space: nowrap; overflow: hidden; }
+.browse-hero-rail { overflow: hidden; text-overflow: ellipsis; }
+.browse-hero-meta .badge { margin-right: 14px; padding: 3px 14px; border-radius: 999px; font-size: 17px; font-weight: 700;
+  letter-spacing: 0.5px; color: var(--text); background: rgba(255, 255, 255, 0.14); }
+.browse-hero-meta .badge.live { background: var(--red); }
+.browse-hero-meta .badge.live:before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+  background: #fff; margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
+.browse-hero-meta .badge.soon { background: rgba(12, 18, 32, 0.7); border: 2px solid rgba(255, 255, 255, 0.45); padding: 1px 12px; }
+.browse-hero-title { margin-top: 14px; font-size: 44px; font-weight: 700; line-height: 1.14; max-height: 100px; overflow: hidden; }
+.browse-hero-sub { margin-top: 10px; font-size: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* F1's description of the video, two lines at most (34 + 14 + 100 + 10 + 30 + 10 + 56 = 254 px of the left half). */
+.browse-hero-desc { margin-top: 10px; font-size: 21px; line-height: 1.32; color: rgba(255, 255, 255, 0.76); max-height: 56px;
+  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+.rails { position: absolute; top: 160px; left: 0; right: 0; bottom: 0; overflow: hidden; z-index: 2; background: transparent; }
+/* A root page without a showcase (nothing to show yet): below the top bar. */
+.root-page .rails { top: 130px; }
+/* With the hero, the screen's edge falls just under the second rail's pictures (its titles stay below it), and the
+   rails fade out there like the lists do. */
+.has-hero .rails { top: 410px; }
+.rails:after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 64px; pointer-events: none; z-index: 2;
+  background: linear-gradient(to top, #0c1220, rgba(12, 18, 32, 0)); }
+/* Scrolling containers move on their own GPU layer (translate3d from the js); focus colours change at once, with no
+   background/border/shadow transitions, which Tizen repaints frame by frame. */
+.rails-inner, .rail-track, .list-inner, .feeds-list, .panel-list { will-change: transform;
+  transition: transform 0.085s cubic-bezier(0.2, 0, 0, 1); }
+/* Held arrow keys: the lists follow each repeat at once (app.js adds the class while a key repeats). */
+.fast-scroll .rails-inner, .fast-scroll .rail-track, .fast-scroll .list-inner, .fast-scroll .feeds-list,
+.fast-scroll .panel-list { transition: none !important; }
+.rail { margin-bottom: 40px; }
+.rail-title { padding: 0 80px; font-size: 28px; margin-bottom: 12px; color: var(--text); text-shadow: 0 2px 10px rgba(12, 18, 32, 0.85); }
+.rail-track { padding: 10px 80px; white-space: nowrap; }
 .tile { display: inline-block; vertical-align: top; width: 384px; margin-right: 24px; white-space: normal; }
-.tile-img { width: 384px; height: 216px; background: var(--surface);
-  border: 4px solid transparent; position: relative; overflow: hidden; }
+.tile-img { width: 384px; height: 216px; background: var(--surface); border-radius: 6px;
+  border: 3px solid rgba(255, 255, 255, 0.08); position: relative; overflow: hidden; transition: transform 0.08s ease-out; }
+/* A soft shade along the bottom, under the badges and over bright artwork. */
+.tile-img:after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 40%; pointer-events: none;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.42), rgba(0, 0, 0, 0)); }
 .tile-art { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat; }
 .tile-art.spoiler, .feeds-hero.spoiler { filter: blur(18px); transform: scale(1.15); }
-.tile.focused .tile-img { border-color: var(--focus); transform: scale(1.04); }
-.tile-title { margin-top: 10px; font-size: 22px; line-height: 1.3; max-height: 58px; overflow: hidden; }
-.tile-sub { font-size: 18px; color: var(--muted); margin-top: 4px; }
-.tile-badge { position: absolute; left: 10px; top: 10px; background: var(--red); padding: 2px 12px;
-  border-radius: 999px; font-size: 18px; font-weight: 700; }
-.tile-badge.soon { background: var(--overlay); border: 2px solid var(--muted); }
-.tile-badge.done { background: var(--overlay); }
-.tile.upcoming .tile-img { opacity: 0.55; }
+.feeds-hero.spoiler { filter: blur(24px); }
+.tile.focused .tile-img { border-color: #ffffff; transform: scale(1.035); }
+.tile-title { margin-top: 12px; font-size: 22px; line-height: 1.3; max-height: 58px; overflow: hidden; color: rgba(255, 255, 255, 0.82); }
+.tile.focused .tile-title { color: #ffffff; font-weight: 600; }
+.tile-sub { font-size: 18px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile-badge { position: absolute; left: 12px; top: 12px; z-index: 1; background: var(--red); padding: 4px 12px;
+  border-radius: 999px; font-size: 16px; font-weight: 700; letter-spacing: 0.4px; text-transform: uppercase;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4); }
+.tile-badge.soon { background: rgba(12, 18, 32, 0.86); border: 2px solid rgba(255, 255, 255, 0.5); padding: 2px 11px; }
+.tile-badge.done { background: rgba(12, 18, 32, 0.86); }
+.tile.upcoming .tile-img { opacity: 0.6; }
+.tile.upcoming.focused .tile-img { opacity: 0.9; }
 .empty { padding: 40px 80px; color: var(--muted); }
 
-/* Feeds */
-.feeds-hero { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat; opacity: 0.25; }
-.feeds-info { position: absolute; left: 120px; top: 120px; width: 1100px; }
-.feeds-info h1 { font-size: 56px; margin-bottom: 12px; }
-.feeds-wrap { margin-top: 40px; height: 760px; overflow: hidden; }
-.feeds-list { transition: transform 0.15s ease-out; }
-.feed { align-items: center; margin-bottom: 12px; padding: 18px 28px; background: var(--surface-a); border: 3px solid transparent;
-  display: flex; justify-content: space-between; }
-.feed.focused { border-color: var(--focus); background: var(--red); }
+/* Scroll edges: lists fade out instead of cutting through a line (pseudo-elements, no extra nodes). The top fade only
+   once the list has scrolled. */
+.list-body:before, .list-body:after, .feeds-wrap:before, .feeds-wrap:after, .panel-wrap:before, .panel-wrap:after {
+  content: ''; position: absolute; left: 0; right: 0; pointer-events: none; z-index: 2; }
+.list-body:before, .feeds-wrap:before { top: 0; height: 36px; opacity: 0; transition: opacity 0.15s ease-out;
+  background: linear-gradient(to bottom, #0c1220, rgba(12, 18, 32, 0)); }
+.list-body:after, .feeds-wrap:after { bottom: 0; height: 64px;
+  background: linear-gradient(to top, #0c1220, rgba(12, 18, 32, 0)); }
+.list-body.scrolled:before, .feeds-wrap.scrolled:before, .panel-wrap.scrolled:before { opacity: 1; }
+.panel-wrap:before { top: 0; height: 30px; opacity: 0; transition: opacity 0.15s ease-out;
+  background: linear-gradient(to bottom, rgba(12, 18, 32, 0.98), rgba(12, 18, 32, 0)); }
+.panel-wrap:after { bottom: 0; height: 48px; background: linear-gradient(to top, rgba(12, 18, 32, 0.98), rgba(12, 18, 32, 0)); }
+
+/* Feeds: the list on the solid page on the left, the session's artwork framed on the right. */
+.feeds-frame { position: absolute; right: 80px; top: 185px; width: 640px; height: 360px; border-radius: 6px; overflow: hidden;
+  border: 1px solid var(--line); background: var(--surface); }
+.feeds-hero { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat; opacity: 1; }
+.feeds-info { position: absolute; left: 80px; top: 70px; width: 1060px; }
+.feeds-info h1 { font-size: 54px; margin: 24px 0 10px; }
+.feeds-wrap { position: relative; margin-top: 30px; height: 680px; overflow: hidden; }
+.feeds-list { padding-top: 4px; }
+.feed { position: relative; align-items: center; margin-bottom: 10px; padding: 16px 28px; background: var(--surface);
+  border: 2px solid transparent; border-radius: 5px; display: flex; justify-content: space-between; font-size: 28px; }
+/* Section headers (Broadcast, Driver onboards) above a feed, from its data-section. */
+.feed.section { margin-top: 46px; }
+.feed.section:first-child { margin-top: 38px; }
+.feed.section:before { content: attr(data-section); position: absolute; left: 4px; top: -36px; font-size: 18px; font-weight: 700;
+  letter-spacing: 2px; text-transform: uppercase; color: var(--muted); }
+.feed.focused { background: var(--surface-hi); color: var(--text); border-color: #ffffff; }
 .feed .feed-type { color: var(--muted); font-size: 22px; }
-.feed.focused .feed-type { color: var(--text); }
+.feed.focused .feed-type { color: var(--focus-muted); }
+.feeds-hint { margin-top: 26px; font-size: 22px; color: var(--muted); }
 
 /* Player */
 /* AVPlay draws video on a hardware plane behind the page, so the page must be see-through. */
@@ -135,11 +233,12 @@ body.avplay #video, body.avplay #video2 { display: none; }
 /* Overlays stay above both video layers (they swap z-index during a feed switch). */
 .osd, .tower, .panel, .spinner { z-index: 10; }
 /* "Up next" card for the next part of a broadcast (pre-show, session, post-show). */
-.upnext { position: absolute; right: 80px; bottom: 300px; width: 560px; padding: 26px 32px;
-  background: rgba(21, 21, 30, 0.75); z-index: 11; }
-.upnext-label { font-size: 22px; color: var(--muted); }
+.upnext { position: absolute; right: 80px; bottom: 300px; width: 560px; padding: 26px 32px; border-radius: 6px;
+  background: var(--overlay); border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6); z-index: 11; }
+.upnext-label { font-size: 20px; color: var(--muted); text-transform: uppercase; letter-spacing: 2px; font-weight: 700; }
 .upnext-title { font-size: 40px; font-weight: 700; margin-top: 6px; }
-.upnext-sub { font-size: 26px; margin-top: 8px; }
+.upnext-sub { font-size: 26px; margin-top: 8px; color: rgba(255, 255, 255, 0.85); }
 .subtitle { z-index: 5; }
 .playback-feedback { position: absolute; left: 50%; top: 50%; width: 192px; height: 192px;
   margin: -96px 0 0 -96px; z-index: 11; opacity: 0; pointer-events: none;
@@ -162,36 +261,71 @@ body.avplay #video, body.avplay #video2 { display: none; }
   0%, 100% { opacity: 0; }
   16%, 60% { opacity: 0.82; }
 }
+/* Light shades at the top and bottom edges only, so the picture stays open behind the bar. */
 .osd { position: absolute; top: 0; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; justify-content: space-between;
-  background: linear-gradient(to bottom, rgba(0,0,0,0.75) 0, transparent 25%, transparent 70%, rgba(0,0,0,0.85) 100%); }
+  background: linear-gradient(to bottom, rgba(12, 18, 32, 0.72) 0%, rgba(12, 18, 32, 0) 26%, rgba(12, 18, 32, 0) 64%, rgba(12, 18, 32, 0.86) 100%); }
 .osd-top { padding: 50px 80px; }
 /* The timing tower covers the left edge; the title and the seek bar then start right of it. */
 .tower-on .osd-top, .tower-on .osd-bottom { padding-left: 380px; }
-.osd-title { font-size: 40px; font-weight: 700; }
+.osd-title { font-size: 40px; font-weight: 700; text-shadow: 0 2px 12px rgba(0, 0, 0, 0.5); }
 .osd-event { font-size: 28px; font-weight: 600; margin-top: 6px; }
-.osd-feed { font-size: 28px; color: var(--muted); margin-top: 4px; }
-.osd-bottom { padding: 0 80px 50px; }
-.osd-track { position: relative; padding-top: 70px; }
-.osd-bar { position: relative; height: 8px; background: rgba(255,255,255,0.25); overflow: hidden; }
-.osd-marker { position: absolute; bottom: -10px; width: 6px; height: 28px; margin-left: -3px; background: var(--focus);
-  box-shadow: 0 0 12px rgba(0,0,0,0.8); }
-/* The jump preview above the bar: time, then lap or session clock, then time of day. Grows upwards. */
-.osd-bubble { position: absolute; bottom: 26px; transform: translateX(-50%); background: var(--overlay);
-  border: 2px solid var(--focus); padding: 8px 18px; font-size: 28px; font-weight: 700;
-  white-space: nowrap; text-align: center; }
-.bubble-clock { font-size: 20px; font-weight: 400; color: var(--muted); }
-.osd-buffer { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(255,255,255,0.35); }
-.osd-progress { position: absolute; left: 0; top: 0; bottom: 0; background: var(--red); }
-.osd-times { display: flex; justify-content: space-between; margin-top: 14px; font-size: 24px; }
-.osd-hint { margin-top: 12px; text-align: center; }
-.live-badge { background: var(--red); padding: 2px 14px; border-radius: 999px; font-weight: 700; }
-.live-badge:not(.behind):before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%;
-  background: #fff; margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
-.live-badge.behind { background: rgba(255, 255, 255, 0.18); }
-.live-badge.focused { box-shadow: 0 0 0 3px #fff; }
-.live-badge.behind.focused { background: var(--red); }
+.osd-feed { font-size: 26px; color: var(--muted); margin-top: 6px; font-weight: 600; letter-spacing: 0.3px; }
+.osd-bottom { padding: 0 80px 46px; }
+.osd-row { display: flex; align-items: flex-start; }
+.osd-main { flex: 1; min-width: 0; }
+.osd-track { position: relative; padding-top: 80px; }
+.osd-bar { position: relative; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); overflow: hidden; }
+.osd-buffer { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(255, 255, 255, 0.32); }
+.osd-progress { position: absolute; left: 0; top: 0; bottom: 0; background: var(--red); border-radius: 999px; }
+/* The span a jump covers, between the playhead and the chosen moment. */
+.osd-preview { position: absolute; top: 0; bottom: 0; background: rgba(255, 255, 255, 0.6); }
+/* Timeline marks (Settings timelineMarkers): white ticks at lights out / Q1-Q3, bands for SC, VSC and red flags. */
+.osd-markers { position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; }
+.osd-mark { position: absolute; top: 0; bottom: 0; }
+.osd-mark.mark-start { width: 3px; margin-left: -1px; background: #ffffff; box-shadow: 0 0 0 1px rgba(12, 18, 32, 0.55); }
+.osd-mark.mark-sc { background: #ff9d00; }
+.osd-mark.mark-vsc { background: #f5c542; }
+.osd-mark.mark-red { background: #e10600; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35); }
+.osd-thumb { position: absolute; bottom: -6px; width: 20px; height: 20px; margin-left: -10px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 4px rgba(225, 6, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.6); }
+.osd-marker { position: absolute; bottom: -8px; width: 4px; height: 24px; margin-left: -2px; border-radius: 2px; background: #fff;
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.75); }
+/* The jump preview above the bar: time and how far, then lap or flag, then time of day. Grows upwards. */
+.osd-bubble { position: absolute; bottom: 30px; transform: translateX(-50%); background: var(--overlay);
+  border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  padding: 12px 20px; font-size: 30px; font-weight: 700; white-space: nowrap; text-align: center; font-variant-numeric: tabular-nums; }
+.bubble-main { display: inline-block; vertical-align: middle; }
+.bubble-delta { display: inline-block; vertical-align: middle; margin-left: 12px; padding: 1px 10px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14); font-size: 19px; font-weight: 700; color: rgba(255, 255, 255, 0.9); }
+.bubble-info { font-size: 21px; font-weight: 600; color: var(--text); margin-top: 4px; }
+.bubble-info.flag-yellow { color: #f5d200; }
+.bubble-info.flag-sc { color: #ff9d00; }
+.bubble-info.flag-red { color: #ff4a3d; }
+.bubble-clock { font-size: 18px; font-weight: 400; color: var(--muted); margin-top: 3px; letter-spacing: 0.5px; }
+.osd-times { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; font-size: 24px; }
+#osd-pos, #osd-dur { font-variant-numeric: tabular-nums; font-weight: 600; }
+.osd-hint { margin-top: 14px; text-align: center; }
+
+/* Paused with the bar hidden: a quiet pill, so a still picture never looks stuck. Clear of the tower when it shows. */
+.paused-pill { position: absolute; left: 80px; bottom: 64px; z-index: 9; display: flex; align-items: center; padding: 10px 22px 10px 16px;
+  border-radius: 999px; background: var(--overlay); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  font-size: 22px; font-weight: 700; letter-spacing: 0.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.paused-pill .kbd-ico { width: 22px; height: 22px; margin-right: 10px; }
+.paused-word { text-transform: uppercase; letter-spacing: 1.5px; }
+.paused-info { margin-left: 12px; color: var(--muted); font-weight: 600; letter-spacing: 0; }
+.tower-on .paused-pill { left: 380px; }
+/* Live, beside the seek bar (NRK-style): at live a red dot and the word, no fill; behind live a quiet slate button. */
+.live-badge { display: inline-flex; align-items: center; flex: none; height: 52px; margin: 58px 0 0 28px; padding: 0 20px;
+  border-radius: 6px; border: 2px solid transparent; color: var(--live-text); font-size: 24px; font-weight: 600; line-height: 1;
+  white-space: nowrap; }
+.live-badge:before { content: ''; display: inline-block; width: 14px; height: 14px; border-radius: 50%; flex: none;
+  margin-right: 12px; background: var(--red); box-shadow: 0 0 0 5px rgba(225, 6, 0, 0.32); }
+.live-badge.behind { background: var(--surface-hi); color: var(--live-go); }
+.live-badge.behind:before { display: none; }
+.live-badge.focused { border-color: #ffffff; background: var(--surface-hi); }
+.live-badge.behind.focused { color: #ffffff; }
 .panel-row.go-live .panel-label:before { content: '● '; color: var(--red); }
-.panel-row.go-live.focused .panel-label:before { color: #fff; }
+.panel-row.go-live.focused .panel-label:before { color: var(--red); }
 
 /* Spinner: red tyre lettering where the browser has conic-gradient masks (Chromium 69+); a plain ring with one
    bright part on older TVs (Tizen 3-4), where the lettering's rotation would not show. Same look as the shell's splash. */
@@ -210,38 +344,137 @@ body.avplay #video, body.avplay #video2 { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .toast { position: absolute; z-index: 30; left: 50%; bottom: 80px; transform: translateX(-50%); max-width: 1400px;
-  background: var(--overlay); padding: 22px 34px;
+  background: var(--overlay); padding: 22px 34px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
   font-size: 26px; line-height: 1.4; white-space: pre-line; }
-/* A new version: the lighter grey of rows and tiles, so it stands out from the dark screens behind it. */
-.toast.notice { background: var(--surface); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6); }
+/* A new version: a raised surface with a red hairline frame, so it stands out from the dark screens behind it. */
+.toast.notice { background: var(--surface-hi); border-color: rgba(225, 6, 0, 0.7); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6); }
 
-/* Lists (calendar, weekend, account) */
-.list-hero { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat; opacity: 0.18; }
+/* Lists (calendar, weekend, standings, account) */
 .list-head { position: absolute; left: 120px; top: 70px; width: 1680px; }
 .list-head h1 { font-size: 54px; margin-top: 24px; }
 .list-head p { margin-top: 8px; }
 .list-body { position: absolute; left: 120px; right: 120px; top: 290px; bottom: 40px; overflow: hidden; }
-.list-inner { transition: transform 0.2s ease-out; }
-.list-day { font-size: 24px; color: var(--muted); text-transform: uppercase; letter-spacing: 2px; margin: 26px 0 10px; }
-.list-row { display: flex; align-items: center; padding: 16px 26px; margin-bottom: 10px;
-  background: var(--surface-a); border: 3px solid transparent; }
-.list-row.focused { border-color: var(--focus); background: var(--red); }
-.list-row.past { opacity: 0.75; }
-.list-row .when { width: 230px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.list-row.focused .when { color: var(--text); }
-.list-row .what { flex: 1; font-size: 30px; }
-.list-row .what small { display: block; font-size: 20px; color: var(--muted); margin-top: 4px; }
-.list-row.focused .what small { color: var(--text); }
-.list-row .badge { padding: 4px 16px; border-radius: 999px; font-size: 20px; font-weight: 700; background: var(--bg); }
-.list-row .badge.live { background: var(--red); }
-.list-row.focused .badge.live { background: #fff; color: var(--red); }
-.list-row.focused .badge.live:before { background: var(--red); }
+.list-inner { padding-top: 4px; }
+/* The menu's lists (Schedule, Standings, the account) sit under the top bar, which has the logo. */
+.has-topbar .list-head { top: 120px; }
+.has-topbar .list-head .brand { display: none; }
+.has-topbar .list-head h1 { margin-top: 10px; font-size: 48px; }
+.has-topbar .list-body { top: 245px; }
+/* The list on the left (~1040 px), a card for the focused row on the right (600 px). */
+.list-split .list-body { right: 760px; }
+.list-side { position: absolute; right: 120px; top: 294px; width: 600px; }
+.has-topbar .list-side { top: 249px; }
+.list-day { display: flex; align-items: center; font-size: 20px; font-weight: 700; color: var(--muted); text-transform: uppercase;
+  letter-spacing: 2.5px; margin: 26px 0 12px; }
+.list-day:after { content: ''; flex: 1; height: 1px; margin-left: 20px; background: rgba(255, 255, 255, 0.12); }
+/* A switch between a list's views (Standings: Drivers | Constructors), flat tabs like the top bar's. */
+.list-switch { display: flex; align-items: center; margin: 22px 0 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
+.list-choice { display: inline-flex; align-items: center; height: 52px; margin-right: 10px; padding: 0 20px; color: var(--muted);
+  font-size: 22px; font-weight: 700; line-height: 1; white-space: nowrap; border-bottom: 3px solid transparent; margin-bottom: -1px; }
+.list-choice.on { color: #ffffff; border-bottom-color: var(--red); }
+.list-choice.focused { color: #ffffff; background: rgba(255, 255, 255, 0.08); border-radius: 5px 5px 0 0; border-bottom-color: #ffffff; }
+.list-row { position: relative; display: flex; align-items: center; padding: 16px 26px; margin-bottom: 10px; border-radius: 5px;
+  background: var(--surface); border: 2px solid transparent; overflow: hidden; }
+/* Focus: the row lifts to a lighter slate with a white frame (no stripes, no white slab); LIVE stays red. */
+.list-row.focused { background: var(--surface-hi); color: var(--text); border-color: #ffffff; }
+.list-row.past { opacity: 0.72; }
+.list-row.past.focused { opacity: 1; }
+.list-row .when { width: 230px; color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+.list-row.focused .when { color: var(--focus-muted); }
+.list-row .what { flex: 1; font-size: 28px; font-weight: 600; min-width: 0; }
+.list-row .what small { display: block; font-size: 20px; font-weight: 400; color: var(--muted); margin-top: 4px; }
+.list-row.focused .what small { color: var(--focus-muted); }
+.list-row .badge { padding: 4px 16px; border-radius: 999px; font-size: 20px; font-weight: 700; background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1); white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
+.list-row.focused .badge { background: rgba(255, 255, 255, 0.14); color: #ffffff; border-color: rgba(255, 255, 255, 0.2); }
+.list-row .badge.live, .list-row.focused .badge.live { background: var(--red); border-color: var(--red); color: #ffffff; }
+/* A setting that is on: a cool-white pill (red is for what is live). */
+.list-row .badge.on { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.5); color: #ffffff; }
+.list-row.focused .badge.on { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.5); color: #ffffff; }
+/* Rows without a time or place (settings, actions) start at the left edge. */
+.list-row .when:empty { display: none; }
 .list-row.info { background: transparent; border: none; padding: 6px 26px; }
 
+/* The card beside a list (list-split): a framed 16:9 picture or preview, then its words. */
+.side-card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.side-art { position: relative; height: 338px; overflow: hidden; background: #0f1829; }
+.side-art.empty { background: linear-gradient(135deg, #20232e 0%, #0f1829 100%); }
+.side-img { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat; transition: opacity 0.14s ease-out; }
+.side-img.fading { opacity: 0; }
+.side-img.spoiler { filter: blur(18px); transform: scale(1.15); }
+.side-preview { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
+.side-body { padding: 22px 26px 26px; }
+.side-eyebrow { font-size: 18px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; color: var(--muted); }
+.side-title { font-family: 'F1 Display', 'Titillium Web', sans-serif; font-size: 36px; font-weight: 700; margin-top: 8px; line-height: 1.15;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.side-sub { font-size: 22px; color: var(--muted); margin-top: 8px; line-height: 1.3; }
+/* Country flags (F1's, 3:2) before a weekend's name: list rows, the card's title, the page title. A thin edge keeps
+   white flags (Japan, Singapore) apart from light rows. */
+.flag { display: inline-block; vertical-align: middle; object-fit: cover; border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18); }
+.row-flag { width: 33px; height: 22px; margin: -4px 14px 0 0; }
+.side-flag { width: 45px; height: 30px; margin: -6px 16px 0 0; }
+.title-flag { width: 66px; height: 44px; margin: -10px 22px 0 0; }
+/* The calendar card's facts: dates, place, track length, race laps; one per line. */
+.side-facts { margin-top: 10px; font-size: 21px; line-height: 1.5; color: var(--text); }
+.side-facts:empty { display: none; }
+.side-fact-label { color: var(--muted); }
+.side-badge { display: inline-block; margin-top: 16px; padding: 4px 16px; border-radius: 999px; font-size: 19px; font-weight: 700;
+  background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.14); white-space: nowrap; }
+.side-badge.live { background: var(--red); border-color: var(--red); }
+.side-badge.on { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.5); }
+.side-note { font-size: 20px; color: var(--muted); margin-top: 14px; line-height: 1.35; }
+
+/* Settings previews (in the side card's picture): what the focused setting changes. */
+.pv-tile { position: absolute; left: 120px; top: 34px; width: 360px; height: 203px; border-radius: 6px; overflow: hidden;
+  border: 3px solid #ffffff; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5); }
+.pv-art { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transition: filter 0.14s ease-out; }
+.pv-art.spoiler { filter: blur(12px); transform: scale(1.15); }
+.pv-badge { position: absolute; left: 10px; top: 10px; padding: 2px 10px; border-radius: 999px; font-size: 14px; font-weight: 700;
+  text-transform: uppercase; background: var(--overlay); }
+.pv-caption { position: absolute; left: 0; right: 0; top: 256px; text-align: center; font-size: 22px; font-weight: 600; }
+.pv-seek { position: absolute; left: 40px; right: 40px; top: 112px; }
+.pv-time { height: 24px; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 13px; }
+.pv-bar { position: relative; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); overflow: hidden; }
+.pv-played { position: absolute; left: 0; top: 0; bottom: 0; width: 46%; background: var(--red); }
+.pv-dot { position: absolute; top: 32px; width: 18px; height: 18px; margin-left: -9px; border-radius: 50%; background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5); }
+.pv-legend { position: absolute; left: 40px; right: 40px; top: 214px; font-size: 19px; color: var(--muted); }
+.pv-key { display: inline-block; margin: 0 22px 10px 0; white-space: nowrap; }
+.pv-key:before { content: ''; display: inline-block; width: 18px; height: 8px; margin-right: 8px; border-radius: 2px; vertical-align: 2px;
+  background: var(--pv-key, #ffffff); }
+.pv-key.tick:before { width: 3px; height: 16px; vertical-align: -2px; }
+.pv-tower { position: absolute; left: 40px; top: 30px; width: 250px; padding: 8px 0; border-radius: 6px; background: var(--overlay);
+  border: 1px solid rgba(255, 255, 255, 0.1); font-family: 'F1 Display', 'Titillium Web', sans-serif; font-size: 18px;
+  transition: opacity 0.14s ease-out; }
+.pv-tower.off { opacity: 0.22; }
+.pv-row { display: flex; align-items: center; height: 46px; padding: 0 12px; }
+.pv-row + .pv-row { border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.pv-row .tw-pos { width: 22px; }
+.pv-row .tw-tla { width: 56px; }
+.pv-row .tw-val { font-size: 16px; }
+.pv-aside { position: absolute; left: 320px; right: 30px; top: 120px; font-size: 22px; color: var(--muted); line-height: 1.35; }
+.pv-aside strong { display: block; font-size: 30px; color: var(--text); margin-bottom: 6px; }
+.pv-formats { position: absolute; left: 40px; right: 40px; top: 70px; display: flex; }
+.pv-format { flex: 1; margin-right: 20px; padding: 26px 22px; border-radius: 6px; border: 2px solid var(--line); background: #0f1829;
+  transition: opacity 0.14s ease-out; }
+.pv-format:last-child { margin-right: 0; }
+.pv-format.on { border-color: #ffffff; background: #1d212c; }
+.pv-format.dim { opacity: 0.4; }
+.pv-format-name { font-family: 'F1 Display', 'Titillium Web', sans-serif; font-size: 34px; font-weight: 700; }
+.pv-format-note { font-size: 19px; color: var(--muted); margin-top: 8px; line-height: 1.3; }
+.pv-summary { position: absolute; left: 40px; right: 40px; top: 0; bottom: 0; display: flex; flex-direction: column; justify-content: center; }
+.pv-summary .row-icon { width: 64px; height: 64px; margin-bottom: 20px; }
+.pv-summary .row-icon .kbd-ico { width: 38px; height: 38px; }
+.pv-summary-main { font-family: 'F1 Display', 'Titillium Web', sans-serif; font-size: 34px; font-weight: 700; line-height: 1.2; }
+.pv-summary-sub { font-size: 21px; color: var(--muted); margin-top: 10px; line-height: 1.35; }
+
 /* Dialog */
-.dialog { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.6);
-  display: flex; align-items: center; justify-content: center; }
-.dialog-box { background: var(--surface); padding: 50px 70px; min-width: 820px; max-width: 1480px; text-align: center; }
+.dialog { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.68);
+  display: flex; align-items: center; justify-content: center; z-index: 20; }
+.dialog-box { background: var(--surface); padding: 50px 70px; min-width: 820px; max-width: 1480px; text-align: center; border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7); }
 .dialog-box h2 { font-size: 42px; }
 #dialog-text { margin-top: 14px; max-height: 560px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: break-word; }
 /* Release notes: read line by line. */
@@ -263,29 +496,40 @@ body.avplay #video, body.avplay #video2 { display: none; }
 
 /* Watch options panel */
 .panel { position: absolute; top: 0; right: 0; bottom: 0; width: 460px; background: var(--overlay);
-  border-left: 3px solid var(--red); }
-.panel-title { font-size: 24px; font-weight: 700; padding: 34px 26px 10px; }
-.panel-wrap { position: absolute; top: 84px; bottom: 52px; left: 0; right: 0; overflow: hidden; }
-.panel-list { transition: transform 0.15s ease-out; }
-.panel-head { font-size: 17px; color: var(--muted); text-transform: uppercase; letter-spacing: 2px; padding: 14px 26px 4px; }
+  border-left: 1px solid var(--line); box-shadow: -16px 0 48px rgba(0, 0, 0, 0.6); }
+.panel-title { font-size: 26px; font-weight: 700; padding: 34px 26px 10px; }
+.panel-wrap { position: absolute; top: 84px; bottom: 76px; left: 0; right: 0; overflow: hidden; }
+.panel-head { display: flex; align-items: center; font-size: 16px; font-weight: 700; color: var(--muted); text-transform: uppercase;
+  letter-spacing: 2px; padding: 18px 26px 6px; }
+.panel-head:after { content: ''; flex: 1; height: 1px; margin-left: 14px; background: rgba(255, 255, 255, 0.1); }
 .panel-note { font-size: 19px; color: var(--muted); padding: 12px 26px 2px; line-height: 1.35; }
-.panel-row { display: flex; align-items: center; height: 42px; padding: 0 26px; border-left: 4px solid transparent; font-size: 21px; }
-.panel-row.focused { background: var(--red); border-left-color: #fff; }
+.panel-row { display: flex; align-items: center; height: 44px; margin: 0 12px; padding: 0 14px; border: 2px solid transparent;
+  border-radius: 5px; font-size: 21px; }
+.panel-row.focused { background: var(--surface-hi); color: var(--text); border-color: #ffffff; border-radius: 5px; }
 .panel-row.current .panel-label { font-weight: 700; }
 .panel-row.current .panel-label:after { content: ' ●'; color: var(--red); font-size: 16px; }
-.panel-row.current.focused .panel-label:after { color: #fff; }
 .panel-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .panel-label small { font-size: 18px; color: var(--muted); margin-left: 10px; }
-.panel-row.focused .panel-label small { color: var(--text); }
+.panel-row.focused .panel-label small { color: var(--focus-muted); }
 .panel-value { color: var(--muted); font-size: 18px; margin-left: 10px; white-space: nowrap; }
+.panel-row.setting .panel-value { background: rgba(255, 255, 255, 0.08); padding: 3px 12px; border-radius: 999px; font-weight: 600; }
 .panel-row.focused .panel-value { color: var(--text); }
+.panel-row.setting.focused .panel-value { background: rgba(255, 255, 255, 0.14); color: var(--text); }
+.panel-row.current.focused .panel-label:after { color: var(--red); }
+/* The multiview page's main action. */
+.panel-row.cta { margin: 12px 26px 6px; padding: 0 22px; height: 50px; border-radius: 999px; background: rgba(255, 255, 255, 0.1);
+  justify-content: center; font-weight: 700; }
+.panel-row.cta .panel-label { flex: none; }
+.panel-row.cta.focused { background: var(--red); color: #ffffff; border-color: #ffffff; }
+.panel-row.cta.go-live .panel-label:before { content: '▶ '; color: inherit; }
 .feed-num { width: 46px; margin-right: 12px; text-align: right; font-weight: 800; font-style: italic;
   font-variant-numeric: tabular-nums; flex: none; }
-.focused .feed-num { color: #fff !important; }
-.feed .feed-name { flex: 1; }
-.feed .feed-name small { margin-left: 14px; color: var(--muted); font-size: 22px; }
-.feed.focused .feed-name small { color: var(--text); }
-.panel-hint { position: absolute; bottom: 16px; left: 26px; right: 26px; font-size: 17px; }
+.feed .feed-name { flex: 1; font-weight: 600; }
+.feed .feed-name small { margin-left: 14px; color: var(--muted); font-size: 22px; font-weight: 400; }
+.feed.focused .feed-name small { color: var(--focus-muted); }
+.panel-hint { position: absolute; bottom: 14px; left: 26px; right: 26px; font-size: 17px; line-height: 1.75; max-height: 60px; overflow: hidden; }
+.panel-hint .kbd { margin-right: 6px; }
+.panel-hint .hint-sep { margin: 0 8px; }
 
 /* Multiview over the video: black everywhere but a rounded hole per feed (a canvas mask), and each feed's name.
    Below the bar, tower and panel. */
@@ -307,8 +551,8 @@ body.avplay #video, body.avplay #video2 { display: none; }
 .mv-data-value { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .mv-data-view { margin-left: auto; color: var(--muted); text-transform: uppercase; font-size: 14px; }
 .mv-data-rows { flex: 1; display: flex; flex-direction: column; flex-wrap: wrap; align-content: flex-start; min-height: 0; }
-.mv-data .tower-row { flex: none; box-sizing: border-box; padding: 0 16px 0 6px; border-radius: 4px; }
-.mv-data .tower-row.alt { background: #1c1c22; }
+.mv-data .tower-row { flex: none; box-sizing: border-box; padding: 0 16px 0 6px; border-radius: 4px; border-bottom: none; }
+.mv-data .tower-row.alt { background: #1a1d26; }
 .mv-data.band .mv-data-rows { flex-direction: row; }
 .mv-data.band .tower-row { padding: 0 10px 0 6px; }
 .mv-data.band .tw-tyre { display: none; }
@@ -322,41 +566,48 @@ body.avplay #video, body.avplay #video2 { display: none; }
 /* Multiview page of watch options: layouts as diagrams of the TV screen (experiment) */
 .panel.wide { width: 680px; }
 .mv-thumbs { padding: 2px 20px 6px; }
-.mv-screen { position: relative; display: inline-block; vertical-align: top; background: #000; }
-.mv-picture { position: absolute; background: #161a21; }
-.mv-cell { position: absolute; box-sizing: border-box; background: #3a414e; border: 2px solid #000; overflow: hidden; }
-.mv-thumb { width: 136px; height: 77px; margin: 6px; outline: 3px solid transparent; outline-offset: 2px; }
-.mv-thumb.chosen { outline-color: rgba(255, 255, 255, 0.55); }
-.mv-thumb.focused { outline-color: var(--red); }
+.mv-screen { position: relative; display: inline-block; vertical-align: top; background: #07080b; border-radius: 8px; overflow: hidden; }
+.mv-picture { position: absolute; background: #12131a; }
+.mv-cell { position: absolute; box-sizing: border-box; background: #2c2f3d; border: 2px solid #07080b; border-radius: 4px; overflow: hidden; }
+.mv-thumb { width: 136px; height: 77px; margin: 6px; border-radius: 5px; overflow: visible;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1); transition: box-shadow 0.12s ease-out; }
+.mv-thumb.chosen { box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.5); }
+.mv-thumb.focused { box-shadow: 0 0 0 3px #fff, 0 0 0 6px var(--red); }
 .mv-thumb .mv-cell { border-width: 1px; }
 .mv-name { display: none; }
-.mv-badge { position: absolute; right: 4px; bottom: 3px; font-size: 12px; font-weight: 700; line-height: 16px; padding: 0 4px; background: var(--red); border-radius: 2px; }
-.mv-preview { display: block; width: 600px; height: 338px; margin: 6px 26px 14px; }
-.mv-preview .mv-cell { display: flex; align-items: center; justify-content: center; text-align: center; font-size: 18px; padding: 4px; }
-.mv-preview .mv-cell.focused { background: var(--red); }
-.mv-feed { display: flex; align-items: center; white-space: nowrap; overflow: hidden; }
+.mv-badge { position: absolute; right: 4px; bottom: 3px; font-size: 12px; font-weight: 700; line-height: 16px; padding: 0 5px; background: var(--red); border-radius: 999px; }
+.mv-preview { display: block; width: 600px; height: 338px; margin: 6px 26px 14px; border-radius: 6px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.5); }
+.mv-preview .mv-cell { display: flex; align-items: center; justify-content: center; text-align: center; font-size: 18px; padding: 4px;
+  border-width: 3px; border-radius: 6px; }
+.mv-preview .mv-cell.focused { background: var(--surface-hi); border-color: #fff; box-shadow: inset 0 0 0 3px var(--red); }
+.mv-feed { display: flex; align-items: center; white-space: nowrap; overflow: hidden; font-weight: 600; }
 .mv-feed .feed-num { margin-right: 6px; }
-.mv-mini { width: 56px; height: 32px; vertical-align: middle; }
-.mv-mini .mv-cell { border-width: 1px; }
+.mv-mini { width: 56px; height: 32px; vertical-align: middle; border-radius: 4px; }
+.mv-mini .mv-cell { border-width: 1px; border-radius: 2px; }
+.panel-row.setting .panel-value .mv-mini { margin: -2px -4px; }
 
 /* Timing tower */
 /* Align with F1's 2026 broadcast tower: x 90, y 44-1034, width 246, rows starting at y 179. */
 .tower { position: absolute; left: 90px; top: 44px; width: 246px; height: 990px; display: flex; flex-direction: column;
-  background: rgba(21, 21, 30, 0.98); font-size: 20px; overflow: hidden; }
+  background: rgba(12, 18, 32, 0.97); font-size: 20px; overflow: hidden; border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65); }
 .tower-head { flex: none; height: 135px; display: flex; flex-direction: column; justify-content: center; align-items: center;
-  border-bottom: 2px solid var(--line); }
-.tower-name { font-size: 17px; color: var(--muted); text-transform: uppercase; }
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12); background: linear-gradient(to bottom, rgba(225, 6, 0, 0.16), rgba(225, 6, 0, 0)); }
+.tower-name { font-size: 17px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; }
 .tower-value { font-size: 30px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.tower-view { font-size: 14px; color: var(--muted); text-transform: uppercase; margin-top: 6px; }
-.tower-flag { margin-top: 6px; padding: 1px 10px; font-size: 16px; font-weight: 800; }
+.tower-view { font-size: 14px; color: var(--muted); text-transform: uppercase; margin-top: 6px; letter-spacing: 1px; }
+.tower-flag { margin-top: 6px; padding: 1px 10px; font-size: 16px; font-weight: 800; border-radius: 4px; }
 .tower-flag.yellow { background: #f5d200; color: #000; }
 .tower-flag.sc, .tower-flag.vsc { background: #ff9d00; color: #000; }
 .tower-flag.red { background: var(--red); }
 #tower-rows { flex: 1; display: flex; flex-direction: column; }
-.tower-row { flex: 1; min-height: 0; display: flex; align-items: center; padding: 0 10px; }
+.tower-row { flex: 1; min-height: 0; display: flex; align-items: center; padding: 0 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.035); }
 .tower-row.out { opacity: 0.45; }
+/* The driver whose onboard is playing. */
+.tower-row.watching { background: rgba(255, 255, 255, 0.12); box-shadow: inset 3px 0 0 #fff; }
 .tw-pos { width: 26px; text-align: right; margin-right: 8px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.tw-bar { width: 4px; height: 20px; margin-right: 8px; }
+.tw-bar { width: 4px; height: 20px; margin-right: 8px; border-radius: 2px; }
 .tw-tla { width: 50px; font-weight: 700; }
 .tw-val { flex: 1; text-align: right; font-size: 19px; font-variant-numeric: tabular-nums; color: #cdcdcd; white-space: nowrap; }
 .tw-val.up { color: #3ccf6e; } .tw-val.down { color: #ff5a4f; } .tw-val.pit, .tw-val.old { color: var(--muted); }
@@ -367,23 +618,24 @@ body.avplay #video, body.avplay #video2 { display: none; }
 
 /* Subtitles and seeker info */
 /* NRK TV's player styles;
- * White on #000000a8, line-height 1.4, padding .1em .3em, radius .125em.
+ * White on #000000a8, a box per line with a small gap between them, radius .125em. Noto's text is 1.36em tall:
+ * padding .1em .45em makes a 1.56em box, and line-height 1.62 leaves ~2 px between the boxes.
  * Use rgba for older Tizen browsers that don't support eight-digit hex colours.
  * Noto Sans Medium at 95% width provides an open alternative to NRK Sans.
  * Keep the font separate from the F1 interface, including in multiview. */
 .subtitle { position: absolute; left: 50%; bottom: 90px; transition: bottom 0.2s ease-out; transform: translateX(-50%); max-width: 1400px;
   font-family: 'Noto Sans Subtitle', Arial, sans-serif; font-size: 38px; font-weight: 500; font-style: normal; font-stretch: 95%;
-  text-align: center; line-height: 1.4; color: #fff; text-shadow: none; width: max-content; }
-.subtitle .sub-line { background: rgba(0, 0, 0, 0.6588235294); padding: .1em .3em; border-radius: .125em;
+  text-align: center; line-height: 1.62; color: #fff; text-shadow: none; width: max-content; }
+.subtitle .sub-line { background: rgba(0, 0, 0, 0.6588235294); padding: .1em .45em; border-radius: .125em;
   -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 /* Shaka's native WebVTT renderer uses video cues rather than the app's subtitle overlay. */
 video::cue { font-family: 'Noto Sans Subtitle', Arial, sans-serif; font-size: 38px; font-weight: 500; font-stretch: 95%; line-height: 1.4;
   color: #fff; background-color: rgba(0, 0, 0, 0.6588235294); text-shadow: none; }
-.bubble-info { font-size: 20px; font-weight: 600; color: var(--muted); margin-top: 2px; }
 
 /* Brand: logo image and "TV" */
 .brand-logo { height: 40px; vertical-align: middle; }
-.brand .brand-tv { font-style: normal; font-weight: 400; margin-left: 8px; vertical-align: middle; font-size: 38px; }
+.brand .brand-tv { font-style: normal; font-weight: 700; letter-spacing: -0.5px; margin-left: 10px; vertical-align: middle; font-size: 38px;
+  position: relative; top: 1px; }
 .login-box .brand-logo { height: 64px; }
 .login-box .brand .brand-tv { font-size: 56px; }
 
@@ -391,10 +643,10 @@ video::cue { font-family: 'Noto Sans Subtitle', Arial, sans-serif; font-size: 38
 @keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .tile-badge.live:before, .list-row .badge.live:before { content: ''; display: inline-block; width: 10px; height: 10px;
   border-radius: 50%; background: #fff; margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
-.topnav .nav-item.has-live:after { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%;
-  background: var(--red); margin-left: 10px; vertical-align: 3px; animation: livePulse 1.4s ease-in-out infinite; }
+.topnav .nav-item.has-live:after { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none;
+  background: var(--red); margin-left: 10px; vertical-align: 0; animation: livePulse 1.4s ease-in-out infinite; }
 
-.osd-visible .subtitle { bottom: 270px; }
+.osd-visible .subtitle { bottom: 290px; }
 /* Narrow subtitles to clear the tower (x 90-336). */
 .tower-on .subtitle { max-width: 1160px; }
 /* In a multiview: on the big feed, or across the picture (app.js placeSubtitles). */
@@ -402,18 +654,66 @@ video::cue { font-family: 'Noto Sans Subtitle', Arial, sans-serif; font-size: 38
 .osd-visible .subtitle.mv { bottom: var(--sub-bottom-osd); }
 
 /* Standings and driver pages */
-.list-row .row-colour { width: 6px; height: 40px; margin-right: 18px; background: var(--grey); flex: none; }
+.list-row .row-colour { width: 6px; height: 40px; margin-right: 18px; background: var(--grey); flex: none; border-radius: 3px; }
 .list-row .row-face { width: 56px; height: 56px; border-radius: 50%; margin-right: 18px; flex: none;
-  background: var(--surface) center top / cover no-repeat; }
-.driver-header { margin-bottom: 10px; }
+  background: var(--surface-hi) center top / cover no-repeat; }
+/* No headshot: the driver's three-letter code in a ring of the team colour. */
+.row-face.mono, .driver-face.mono { border: 2px solid rgba(255, 255, 255, 0.35); display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(circle at 50% 30%, #2f3245 0%, #1a1d26 100%); }
+.row-face.mono:after, .driver-face.mono:after { content: attr(data-code); font-weight: 700; letter-spacing: 0.5px; color: var(--text); }
+.row-face.mono:after { font-size: 17px; }
+.driver-face.mono { border-width: 4px; }
+.driver-face.mono:after { font-size: 46px; font-family: 'F1 Display', 'Titillium Web', sans-serif; }
+/* Points as a share of the leader's, along the row's bottom edge. */
+.row-progress { position: absolute; left: 0; bottom: 0; height: 3px; background: rgba(255, 255, 255, 0.4); border-radius: 0 2px 2px 0; opacity: 0.8; }
+.list-row.focused .row-progress { opacity: 1; }
+.row-delta { margin-right: 16px; font-size: 20px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.list-row.focused .row-delta { color: var(--focus-muted); }
+/* A monogram on the focused row: a dark disc that keeps its white code. */
+.list-row.focused .row-face.mono { background: var(--bg); }
+/* Championship battle: a solid card of its own above the tables, with a chart mark; focused, it lifts like every row. */
+.list-row.featured { padding-top: 22px; padding-bottom: 22px; border-color: var(--line); background: var(--surface); }
+.list-row.featured.focused { background: var(--surface-hi); border-color: #ffffff; }
+/* A row's icon (rounded strokes, js iconSvg), such as the battle chart's. */
+.row-icon { width: 44px; height: 44px; margin-right: 20px; flex: none; display: flex; align-items: center; justify-content: center;
+  border-radius: 10px; background: rgba(255, 255, 255, 0.08); color: #ffffff; }
+.row-icon .kbd-ico { width: 28px; height: 28px; }
+.list-row.focused .row-icon { background: rgba(255, 255, 255, 0.14); }
+.list-row.featured .badge { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.3); padding: 5px 20px; }
+.list-row.featured .badge:after { content: ' ›'; }
+.list-row.featured.focused .badge { background: rgba(255, 255, 255, 0.14); color: #ffffff; border-color: rgba(255, 255, 255, 0.3); }
+/* A driver's race results: the podium in gold, silver and bronze on the round and the points (no edge stripes). */
+.list-row.podium-1 .when { color: #f5c542; }
+.list-row.podium-2 .when { color: #cfd5e0; }
+.list-row.podium-3 .when { color: #d68b52; }
+.list-row.podium-1 .badge { background: #f5c542; border-color: #f5c542; color: #0c1220; }
+.list-row.podium-2 .badge { border-color: rgba(207, 213, 224, 0.6); color: #cfd5e0; }
+.list-row.podium-3 .badge { border-color: rgba(214, 139, 82, 0.6); color: #d68b52; }
+/* Focused (white): the podium colours deepen so they still read. */
+.list-row.podium-1.focused .when { color: #9a7300; }
+.list-row.podium-2.focused .when { color: #5d6575; }
+.list-row.podium-3.focused .when { color: #94511f; }
+.list-row.podium-1.focused .badge { background: #f5c542; border-color: #c99a1c; color: #0c1220; }
+.list-row.podium-2.focused .badge { background: #cfd5e0; border-color: #9aa3b3; color: #0c1220; }
+.list-row.podium-3.focused .badge { background: #e3a676; border-color: #b8743f; color: #0c1220; }
+.driver-header { margin-bottom: 10px; padding: 18px 0 0 18px; border-radius: 10px;
+  background: radial-gradient(ellipse 620px 300px at 230px 120px, var(--team-glow, rgba(255, 255, 255, 0.06)) 0%, rgba(12, 18, 32, 0) 100%); }
 .driver-card { display: flex; align-items: center; margin-bottom: 26px; }
-.driver-face { width: 190px; height: 190px; border-radius: 50%; background: var(--surface) center top / cover no-repeat; flex: none; }
-.driver-number { font-size: 120px; font-weight: 700; font-style: italic; width: 230px; text-align: center; color: var(--text); }
-.stat-tiles { display: flex; flex-wrap: wrap; flex: 1; }
-.stat-tile { width: 138px; margin: 8px 12px 8px 0; padding: 14px 14px; background: var(--surface-a); }
-.stat-value { font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.stat-label { font-size: 19px; color: var(--muted); margin-top: 4px; }
-.chart-title { font-size: 22px; color: var(--muted); text-transform: uppercase; letter-spacing: 2px; margin: 6px 0 8px; }
+.driver-face { width: 168px; height: 168px; border-radius: 50%; background: var(--surface-hi) center top / cover no-repeat; flex: none;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55); }
+/* Sized by its text ("44" ~150 px, a code like "VER" ~215 px); the right padding takes the slant. The tiles get the rest. */
+.driver-number { font-size: 92px; font-weight: 700; font-style: italic; min-width: 170px; padding: 0 20px 0 12px; flex: none; text-align: center; color: var(--text);
+  text-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); }
+.stat-tiles { display: flex; flex: 1; min-width: 0; }
+/* All eight tiles share one row: each has ~135 px for text (~127 beside a three-letter code); "Fastest laps", the
+   longest label, needs ~107 px. */
+.stat-tile { flex: 1; min-width: 0; margin: 8px 8px 8px 0; padding: 14px 10px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--surface); }
+.stat-value { font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.stat-tile:last-child { margin-right: 0; }
+.stat-label { font-size: 16px; color: var(--muted); margin-top: 6px; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chart-title { font-size: 20px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 2px; margin: 6px 0 8px; }
 .points-chart { display: block; }
 .points-chart .axis { stroke: rgba(255, 255, 255, 0.18); stroke-width: 1; }
 .points-chart .bar { transition: opacity 0.15s; }
@@ -436,10 +736,11 @@ video::cue { font-family: 'Noto Sans Subtitle', Arial, sans-serif; font-size: 38
 .battle-chart .crosshair { stroke: rgba(255, 255, 255, 0.35); stroke-width: 2; stroke-dasharray: 4 6; }
 .battle-chart .marker { stroke: var(--bg); stroke-width: 2; }
 .battle-chart .endlabel { fill: var(--text); font-size: 20px; font-weight: 700; }
-.chart-readout { position: absolute; right: 120px; top: 330px; width: 300px; padding: 22px 24px; background: var(--surface-a); }
-.readout-round { font-size: 22px; color: var(--muted); }
+.chart-readout { position: absolute; right: 120px; top: 330px; width: 300px; padding: 22px 24px; background: var(--surface-a);
+  border-radius: 6px; border: 1px solid var(--line); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); }
+.readout-round { font-size: 20px; color: var(--muted); text-transform: uppercase; letter-spacing: 1.5px; font-weight: 700; }
 .readout-name { font-size: 30px; font-weight: 700; margin: 4px 0 16px; }
-.readout-row { display: flex; align-items: center; height: 44px; font-size: 24px; }
+.readout-row { display: flex; align-items: center; height: 44px; font-size: 24px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
 .readout-pos { width: 30px; color: var(--muted); }
 .readout-swatch { width: 26px; height: 0; border-top: 4px solid var(--grey); margin-right: 12px; }
 .readout-swatch.dashed { border-top-style: dashed; }

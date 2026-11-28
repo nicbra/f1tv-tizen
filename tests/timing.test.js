@@ -227,3 +227,17 @@ test('the session key finds a session the index names differently', async () => 
   await tick(); await tick();
   assert.equal(workers[0].sent.at(-1).path, '2024/race/');
 });
+
+test('markers come from the worker once timing is loaded, and go with stop', async () => {
+  const { Timing, workers } = timing({ Meetings: [] });
+  assert.equal(Timing.markers(), null);
+  Timing.load(meta, 'T', false);
+  await tick(); await tick();
+  const w = workers[0], marks = { starts: [{ t: 1000, label: 'Lights Out' }], events: [] };
+  w.onmessage({ data: { type: 'markers', markers: marks } });
+  assert.equal(Timing.markers(), null, 'not before loaded');
+  w.onmessage({ data: { type: 'loaded', info: {} } });
+  assert.deepEqual(Timing.markers(), marks);
+  Timing.stop();
+  assert.equal(Timing.markers(), null);
+});

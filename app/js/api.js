@@ -588,6 +588,13 @@ var F1Api = (function () {
    * The broadcast schedule of a race weekend, from a page's interactive_schedule container:
    * [{ contentId, title, series, start, end, pictureUrl, meeting }] sorted by start time.
    */
+  /** F1's description of an item, unless it only repeats the title ("Practice 2" described as "Practice 2"). */
+  function describe(m, title) {
+    var same = String(title || '').trim().toLowerCase();
+    var texts = [m.longDescription, m.shortDescription].map(function (t) { return String(t || '').trim(); });
+    return texts.filter(function (t) { return t && t.toLowerCase() !== same; })[0] || '';
+  }
+
   function scheduleFrom(containers) {
     var box = (containers || []).filter(function (c) { return c.layout === 'interactive_schedule'; })[0];
     var groups = box && box.retrieveItems && box.retrieveItems.resultObj && box.retrieveItems.resultObj.containers;
@@ -599,6 +606,7 @@ var F1Api = (function () {
         contentId: m.contentId || ev.id,
         houseId: m.externalId || '',       // links the parts of a multipart event (see app.js offerNextPart)
         title: m.titleBrief || m.title || '',
+        desc: describe(m, m.titleBrief || m.title),
         series: e.Series || m.uiSeries || '',
         start: toMs(e.sessionStartDate) || m.contractStartDate || null,
         end: toMs(e.sessionEndDate) || toMs(e.sessionEndTime),
@@ -615,6 +623,38 @@ var F1Api = (function () {
   }
 
   /** Meetings of a season page (the "2026 Season" menu entry), in calendar order. */
+  /*
+   * F1's official meeting names come in capitals ("FORMULA 1 MSC CRUISES GRAN PREMIO DEL MADE IN ITALY E
+   * DELL'EMILIA-ROMAGNA 2026"). Written as F1's site does: words capitalised, sponsor acronyms kept, linking words small.
+   */
+  var NAME_ACRONYMS = { AWS: 1, MSC: 1, DHL: 1, STC: 1, TAG: 1, GP: 1, USA: 1, UAE: 1 };
+  var NAME_SMALL = { de: 1, del: 1, della: 1, di: 1, da: 1, do: 1, du: 1, des: 1, la: 1, le: 1, el: 1, e: 1, y: 1, et: 1, 'in': 1,
+    of: 1, the: 1, and: 1, van: 1, von: 1 };
+  function officialName(s) {
+    return String(s).trim().split(/\s+/).map(function (w, i) {
+      if (!w) return w;
+      if (NAME_ACRONYMS[w]) return w;
+      var low = w.toLowerCase();
+      if (i && NAME_SMALL[low]) return low;
+      // Each part after a hyphen capitalised too; dell'emilia-romagna -> dell'Emilia-Romagna (the elision stays small).
+      var elided = /^(d|dell|l)'(.+)$/.exec(low), head = '';
+      if (elided && i) { head = elided[1] + "'"; low = elided[2]; }
+      return head + low.replace(/(^|-)(\S)/g, function (m, p, c) { return p + c.toUpperCase(); });
+    }).join(' ');
+  }
+
+  /**
+   * A country's flag, as F1 TV's site shows it beside a weekend: <imgCDNFlags from F1's config>countries/<MeetingCountryKey>.png
+   * (512x341 PNG). '' without a key.
+   */
+  var FLAGS_BASE = 'https://ott-img.formula1.com/';
+  function flagUrl(countryKey) {
+    if (!/^\d+$/.test(String(countryKey || ''))) return '';
+    var base = state.config && state.config.imgCDNFlags;
+    if (!/^https:\/\/[^\s"']+\/$/.test(base || '')) base = FLAGS_BASE;
+    return base + 'countries/' + countryKey + '.png';
+  }
+
   function seasonFrom(containers) {
     var out = [], seen = {};
     (containers || []).forEach(function (c) {
@@ -633,7 +673,14 @@ var F1Api = (function () {
           start: toMs(e.Meeting_Start_Date),
           end: toMs(e.Meeting_End_Date),
           pictureUrl: m.pictureUrl,
-          uri: a.uri
+          uri: a.uri,
+          // For the calendar's card: F1's own name in capitals, the circuit, and the race's length.
+          officialName: officialName(e.Meeting_Official_Name || ''),
+          circuit: e.Circuit_Short_Name || '',
+          near: e.Circuit_Location || '',
+          trackKm: e.Track_Length || '',
+          laps: e.Scheduled_Lap_Count || '',
+          countryKey: e.MeetingCountryKey || ''
         });
       });
     });
@@ -906,6 +953,8 @@ var F1Api = (function () {
     },
     scheduleFrom: scheduleFrom,
     seasonFrom: seasonFrom,
+    flagUrl: flagUrl,
+    officialName: officialName,
     streamInfo: streamInfo,
     resumePosition: resumePosition,
     savePosition: savePosition,

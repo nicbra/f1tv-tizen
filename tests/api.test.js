@@ -302,6 +302,15 @@ test('scheduleFrom reads the weekend schedule from the ALL group, sorted by star
   assert.equal(s.events[1].houseId, 'FOM_SESSION_11392'); // links the parts of a pre-show / session / post-show
 });
 
+test('scheduleFrom keeps F1\'s description of an event only when it says more than the title', () => {
+  const { F1Api } = api();
+  const containers = [{ layout: 'interactive_schedule', retrieveItems: { resultObj: { containers: [{ eventName: 'ALL', events: [
+    event(1, 'Practice 2', 1000, { longDescription: ' practice 2 ', shortDescription: 'Second practice under the lights' }),
+    event(2, 'Qualifying', 2000, { longDescription: 'Qualifying' }),
+    event(3, 'Race', 3000, { longDescription: '  The 58-lap season finale  ' })] }] } } }];
+  assert.deepEqual(plain(F1Api.scheduleFrom(containers).events.map((e) => e.desc)), ['Second practice under the lights', '', 'The 58-lap season finale']);
+});
+
 test('scheduleFrom returns null for pages without a schedule', () => {
   const { F1Api } = api();
   assert.equal(F1Api.scheduleFrom([{ layout: 'hero' }]), null);
@@ -321,6 +330,35 @@ test('seasonFrom lists each meeting once, in calendar order, with round and date
   ]);
   assert.deepEqual(plain(season.map((m) => [m.key, m.round, m.country])), [['17', '17', 'Country 17'], ['18', '18', 'Country 18']]);
   assert.equal(season[0].start, Date.parse('2026-10-09T00:00:00Z'));
+});
+
+test('seasonFrom carries the calendar card\'s facts: official name, circuit, track length, race laps', () => {
+  const { F1Api } = api();
+  const items = [meeting('22', 'Qatar Grand Prix', '2026-11-27T00:00:00+00:00', { Meeting_Official_Name: 'FORMULA 1 QATAR AIRWAYS QATAR GRAND PRIX 2026',
+    Circuit_Short_Name: 'Lusail', Circuit_Location: 'Doha', Track_Length: '5.419', Scheduled_Lap_Count: '57' })];
+  const m = F1Api.seasonFrom([{ retrieveItems: { resultObj: { containers: items } } }])[0];
+  assert.deepEqual(plain([m.officialName, m.circuit, m.near, m.trackKm, m.laps]),
+    ['Formula 1 Qatar Airways Qatar Grand Prix 2026', 'Lusail', 'Doha', '5.419', '57']);
+});
+
+test('flagUrl: F1\'s flag address from its config, the known one without; nothing without a numeric key', () => {
+  const { F1Api } = api();
+  assert.equal(F1Api.flagUrl('149'), 'https://ott-img.formula1.com/countries/149.png');
+  F1Api.state.config = { imgCDNFlags: 'https://img.example/' };
+  assert.equal(F1Api.flagUrl(149), 'https://img.example/countries/149.png');
+  F1Api.state.config = { imgCDNFlags: 'javascript:alert(1)/' };
+  assert.equal(F1Api.flagUrl('149'), 'https://ott-img.formula1.com/countries/149.png');
+  assert.equal(F1Api.flagUrl(''), '');
+  assert.equal(F1Api.flagUrl('../x'), '');
+});
+
+test('official meeting names are written like F1\'s site: sponsor acronyms kept, linking words small', () => {
+  const { F1Api } = api();
+  assert.equal(F1Api.officialName("FORMULA 1 MSC CRUISES GRAN PREMIO DEL MADE IN ITALY E DELL'EMILIA-ROMAGNA 2026"),
+    "Formula 1 MSC Cruises Gran Premio del Made in Italy e dell'Emilia-Romagna 2026");
+  assert.equal(F1Api.officialName('FORMULA 1 AWS GRAN PREMIO DE ESPAÑA 2026'), 'Formula 1 AWS Gran Premio de España 2026');
+  assert.equal(F1Api.officialName('FORMULA 1 GRANDE PRÊMIO DE SÃO PAULO 2026'), 'Formula 1 Grande Prêmio de São Paulo 2026');
+  assert.equal(F1Api.officialName(''), '');
 });
 
 test('seasonFrom marks testing events', () => {

@@ -9,9 +9,27 @@
 @font-face { font-family: 'F1 Display'; src: url('../fonts/Formula1-Black.woff2') format('woff2');
   font-weight: 900; font-style: normal; }
 
-h1, h2, .osd-title, .rail-title, .driver-number, .brand-tv, .upnext-title {
+h1, h2, .osd-title, .rail-title, .driver-number, .brand-tv, .upnext-title,
+.panel-title, .stat-value, .bubble-main, .readout-name, .side-title, .paused-pill,
+.mv-label, .feed-num, .feed .feed-name, .panel-row.feed-row .panel-label, .topnav .nav-item, .list-choice {
   font-family: 'F1 Display', 'Titillium Web', sans-serif;
 }
+
+/* F1 Display runs wider than Titillium Web: dial down slightly in compact bars and rows, and keep full driver names
+   in Titillium Web so the broadcast TLA/number and full name contrast cleanly. */
+.topnav .nav-item { font-size: 20px; padding: 0 20px; }
+.panel-title { font-size: 22px; }
+.feed .feed-name { font-size: 24px; }
+.feed .feed-num { font-size: 22px; width: 52px; }
+.panel-row.feed-row .panel-label { font-size: 18px; }
+.panel-row.feed-row .feed-num { font-size: 18px; width: 48px; }
+.feed .feed-name small, .panel-row.feed-row .panel-label small {
+  font-family: 'Titillium Web', 'SamsungOne', Arial, sans-serif;
+}
+.mv-label { font-size: 17px; }
+.stat-value { font-size: 34px; }
+.side-title { font-size: 32px; }
+.paused-pill { font-size: 20px; }
 
 /* The timing tower, and the timing data beside a multiview, in F1's broadcast font, a little smaller since it runs
    wider. */

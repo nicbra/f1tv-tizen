@@ -931,3 +931,61 @@ test('the qualifying part is right after a reconnect (SessionData series sent ag
   assert.equal(ask(Date.parse('2026-10-25T14:00:00Z') + 3 * 1200000 + 1000).part, 3);
   assert.equal(ask(Date.parse('2026-10-25T14:00:00Z') + 1.5 * 1200000).part, 1);
 });
+
+// ---------- seek bar markers ----------
+
+test('markers: a race has lights out and its safety car, VSC and red flag stretches', async () => {
+  const w = await loadedWorker({
+    ...base(),
+    SessionData: stream(line(10, { Series: [], StatusSeries: [{ Utc: iso(10), TrackStatus: 'AllClear' }] }),
+      line(100, { StatusSeries: { 1: { Utc: iso(100), SessionStatus: 'Started' } } })),
+    TrackStatus: stream(line(200, { Status: '4', Message: 'SCDeployed' }), line(300, { Status: '1', Message: 'AllClear' }),
+      line(400, { Status: '6', Message: 'VSCDeployed' }), line(420, { Status: '7', Message: 'VSCEnding' }),
+      line(430, { Status: '1', Message: 'AllClear' }), line(500, { Status: '5', Message: 'Red' }), line(560, { Status: '2', Message: 'Yellow' }),
+      line(900, { Status: '4', Message: 'SCDeployed' })),
+    Heartbeat: stream(line(5, { Utc: iso(5) }), line(1000, { Utc: iso(1000) }))
+  });
+  const m = w.messages.find((x) => x.type === 'markers').markers;
+  assert.deepEqual(m.starts, [{ t: at(100), label: 'Lights Out' }]);
+  assert.deepEqual(m.events, [
+    { kind: 'sc', label: 'Safety car', from: at(200), to: at(300) },
+    { kind: 'vsc', label: 'VSC', from: at(400), to: at(430) },     // deployed and ending: one stretch
+    { kind: 'red', label: 'Red flag', from: at(500), to: at(560) },
+    { kind: 'sc', label: 'Safety car', from: at(900), to: at(1000) }   // still out at the archive's end
+  ]);
+});
+
+test('markers: qualifying marks each part once, a sprint shootout as SQ', async () => {
+  for (const [name, prefix] of [['Qualifying', 'Q'], ['Sprint Qualifying', 'SQ']]) {
+    const w = await loadedWorker({
+      ...base(),
+      SessionInfo: stream(line(0, { Type: 'Qualifying', Name: name })),
+      SessionData: stream(line(10, { Series: { 0: { Utc: iso(10), QualifyingPart: 1 } } }),
+        line(20, { Series: { 1: { Utc: iso(20), QualifyingPart: 1 } } }),
+        line(600, { Series: { 2: { Utc: iso(600), QualifyingPart: 2 } } }), line(900, { Series: { 3: { Utc: iso(900), QualifyingPart: 3 } } }))
+    });
+    const m = w.messages.find((x) => x.type === 'markers').markers;
+    assert.deepEqual(m.starts.map((s) => [s.t, s.label]), [[at(10), prefix + '1'], [at(600), prefix + '2'], [at(900), prefix + '3']]);
+    assert.deepEqual(m.events, []);
+  }
+});
+
+test('markers: a live safety car is told as it comes, and its end when it goes in', async () => {
+  const w = harness({}, null, PATH, null, () => at(590));
+  w.load(true);
+  for (let i = 0; i < 50 && !w.sockets.length; i++) await new Promise(setImmediate);
+  const ws = w.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: '{}' + RS });
+  ws.onmessage({ data: frame({ type: 3, invocationId: '1', result: { SessionInfo: { Path: PATH, Type: 'Race', Name: 'Test GP' } } }) });
+  await w.loaded();
+  const latest = () => w.messages.filter((m) => m.type === 'markers').at(-1).markers;
+  assert.deepEqual(latest(), { starts: [], events: [] });
+  ws.onmessage({ data: frame({ type: 1, target: 'feed', arguments: ['TrackStatus', { Status: '4', Message: 'SCDeployed' }, iso(600)] }) });
+  assert.deepEqual(latest().events, [{ kind: 'sc', label: 'Safety car', from: at(600), to: null }]);
+  ws.onmessage({ data: frame({ type: 1, target: 'feed', arguments: ['TrackStatus', { Status: '1', Message: 'AllClear' }, iso(700)] }) });
+  assert.deepEqual(latest().events, [{ kind: 'sc', label: 'Safety car', from: at(600), to: at(700) }]);
+  const count = w.messages.filter((m) => m.type === 'markers').length;
+  ws.onmessage({ data: frame({ type: 1, target: 'feed', arguments: ['Heartbeat', { Utc: iso(710) }, iso(710)] }) });
+  assert.equal(w.messages.filter((m) => m.type === 'markers').length, count, 'told again without a change');
+});

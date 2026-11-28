@@ -8,6 +8,7 @@ var Settings = (function () {
     onboardAudio: 'teamradio',   // an onboard's sound: its team radio, or what the viewer picked on an onboard
     subtitles: '',       // subtitle language, '' = off
     spoilerFree: false,  // blur the artwork of replays and highlights
+    timelineMarkers: 'all',   // the seek bar's marks: 'all' (starts, safety cars, red flags) | 'starts' | 'off'
     hdr: true,           // 4K HDR where the subscription and TV allow it; off: always SDR
     multiview: 'side2',  // the multiview layout offered first (HdrStream.layouts; experiment)
     updates: 'automatic', // automatic | off (legacy booleans are read below)

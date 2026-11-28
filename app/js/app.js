@@ -28,6 +28,11 @@
   var seasonTitle = '';    // its menu title, such as "2026 Season"
   var upNext = null;       // { ctx, ev, timer, left } while the "Up next" card is shown
   var navSeq = 0;          // bumped by every screen change, so a load that finishes after the viewer moved on is dropped
+  var listTab = null;      // the menu's list on the list screen ('schedule', 'standings', 'account'), else null
+  var navHold = false;     // the viewer glides along the top bar: a tab that loads keeps the focus up there
+  var navSwitchTimer = null;
+  var NAV_SWITCH_MS = 220; // a highlighted tab opens once the presses stop (quick presses skip the tabs between)
+  var navCursor = -1;      // the tab the focus is on while it is in the top bar, else -1
 
   var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   var LANG_NAMES = { eng: 'English', deu: 'Deutsch', fra: 'Français', nld: 'Nederlands', por: 'Português',
@@ -43,10 +48,18 @@
     // A feed asked for while another loaded is dropped once the viewer goes anywhere but the player.
     if (name !== 'player') queuedFeed = null;
     hidePlaybackFeedback();
+    // Leaving the screen drops a tab the top bar was about to open. A list drawn on the same screen (Schedule's
+    // calendar arriving while the viewer glided on to Standings) keeps it, or that tab would never open.
+    if (name !== screen) {
+      clearTimeout(navSwitchTimer);
+      navSwitchTimer = null;
+    }
     ['start', 'login', 'browse', 'list', 'chart', 'feeds', 'player'].forEach(function (n) {
       $('screen-' + n).classList.toggle('hidden', n !== name);
     });
     screen = name;
+    listTab = null;   // renderList and tabLoading name the menu's list again
+    syncTopbar();
     if (name === 'player' && dialog && updateNoticeOpen) dialog.close(false);
     if (name !== 'player') setTimeout(function () { showUpdateNotices(); applyDownloadedUpdate(); }, 100);
     if (leftPlayer) setTimeout(checkForUpdate, 100);
@@ -77,6 +90,109 @@
     if (cls) e.className = cls;
     if (text != null) e.textContent = text;
     return e;
+  }
+
+  /** A vertical shift on the element's own GPU layer. */
+  function shiftY(e, y) { e.style.transform = 'translate3d(0, ' + y + 'px, 0)'; }
+
+  /**
+   * Where a list's rows sit, read once after it is drawn and shown: reading offsetTop right after the focus class
+   * moved makes the TV lay the page out again on every key press. cache: { view: 0 } per list; box: the list's
+   * viewport. Measured again while it reads 0 (the list was hidden then). Returns the viewport's height.
+   */
+  function measureRows(cache, rows, box) {
+    if (cache.view) return cache.view;
+    var view = box.clientHeight;
+    if (!view) return 0;
+    rows.forEach(function (row) {
+      row.forEach(function (e) {
+        var at = e._anchor || e;
+        e._top = at.offsetTop;
+        e._h = at.offsetHeight;
+      });
+    });
+    cache.view = view;
+    return view;
+  }
+  function rowTop(e) { return e._top != null ? e._top : (e._anchor || e).offsetTop; }
+  function rowHeight(e) { return e._h != null ? e._h : (e._anchor || e).offsetHeight; }
+
+  /*
+   * Held arrow keys: while a direction repeats (the TV's key repeat, or presses under 140 ms apart), the body has
+   * .fast-scroll, which takes the lists' slide off so they follow at once; it goes 160 ms after the last press.
+   * heldRun counts the key's repeats in one direction (watch options' feed list steps two rows after five).
+   */
+  var lastArrow = { key: null, at: 0 }, heldRun = 0, fastScrollTimer = null;
+  function noteArrow(key, repeat) {
+    var arrow = key === K.UP || key === K.DOWN || key === K.LEFT || key === K.RIGHT, now = Date.now();
+    var dt = now - lastArrow.at;
+    var same = arrow && key === lastArrow.key;
+    // Some Tizen remotes emit held keys ~60-120 ms apart with repeat=false; dt>=20 avoids synchronous test loops.
+    var repeated = repeat || (dt >= 20 && dt < 150);
+    heldRun = same && repeated ? heldRun + 1 : 0;
+    var held = same && (repeat || dt < 140);
+    lastArrow = { key: arrow ? key : null, at: now };
+    if (!held) return;
+    document.body.classList.add('fast-scroll');
+    clearTimeout(fastScrollTimer);
+    fastScrollTimer = setTimeout(function () { document.body.classList.remove('fast-scroll'); }, 160);
+  }
+
+  /*
+   * Remote keys and small marks as inline SVG with rounded strokes (no Unicode arrows or "BACK", which TVs draw
+   * differently or as colour emoji). 18x18 grid; drawn in the text colour.
+   */
+  var ICONS = {
+    back: 'M7 3.5L3.5 7L7 10.5M3.5 7H11a3.75 3.75 0 0 1 0 7.5H7.5',   // Samsung's return key: a U-turn arrow
+    up: 'M4.5 11.5L9 7l4.5 4.5',
+    down: 'M4.5 6.5L9 11l4.5-4.5',
+    left: 'M11.5 4.5L7 9l4.5 4.5',
+    right: 'M6.5 4.5L11 9l-4.5 4.5',
+    ud: 'M5 7l4-3.5L13 7M5 11l4 3.5 4-3.5',
+    lr: 'M7 5L3.5 9 7 13M11 5l3.5 4-3.5 4',
+    pause: 'M6.5 4.5v9M11.5 4.5v9',
+    chart: 'M3 3.5v11h12M5.5 11.5l3-3.5 2.5 2 3.5-5',
+    tv: 'M3 4.5h12a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1zM6.5 15.5h5',
+    person: 'M9 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3.5 15.5c.8-2.8 3-4.2 5.5-4.2s4.7 1.4 5.5 4.2',
+    update: 'M14.5 8.5A5.5 5.5 0 1 1 12.8 4.6M14.5 3v3.5H11',
+    info: 'M9 15.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM9 8.5v4M9 5.75v.01',
+    pulse: 'M2.5 9.5h3l2-4.5 3 8 2-3.5h3'
+  };
+  /** An icon by name, or several in one ('ud lr'). */
+  function iconSvg(name) {
+    return String(name).split(' ').map(function (n) {
+      return '<svg class="kbd-ico" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" ' +
+        'stroke-linejoin="round" aria-hidden="true"><path d="' + ICONS[n] + '"/></svg>';
+    }).join('');
+  }
+  function isIcon(keys) { return String(keys).split(' ').every(function (n) { return !!ICONS[n]; }); }
+
+  /** Text for innerHTML. */
+  function esc(text) {
+    return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  /**
+   * Remote hints as keycaps: pairs of [keys, what they do] (the app's own fixed words, never data), or a plain
+   * string. Keys are icon names ('back', 'lr', 'ud lr', ...) or a word ('OK'). Set only when changed (the player's
+   * hint is redrawn four times a second).
+   */
+  function setHints(e, pairs) {
+    var html = typeof pairs === 'string' ? pairs : pairs.filter(Boolean).map(function (p) {
+      return '<span class="hint-item"><span class="kbd">' + (isIcon(p[0]) ? iconSvg(p[0]) : p[0]) + '</span> ' + p[1] + '</span>';
+    }).join('<span class="hint-sep">·</span>');
+    if (e._hint === html) return;
+    e._hint = html;
+    if (typeof pairs === 'string') e.textContent = html;
+    else e.innerHTML = html;
+  }
+
+  /** "#3671c6" as rgba() with the given alpha (no 8-digit hex on older TVs); null for anything else. */
+  function rgbaOf(hex, a) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    if (!m) return null;
+    var n = parseInt(m[1], 16);
+    return 'rgba(' + (n >> 16) + ', ' + ((n >> 8) & 255) + ', ' + (n & 255) + ', ' + a + ')';
   }
 
   function pad(n) { return (n < 10 ? '0' : '') + n; }
@@ -126,6 +242,96 @@
 
   function tickClock() { $('clock').textContent = hhmm(Date.now()); }
 
+  /*
+   * The top bar shows on the menu's pages: the root browse pages (Home, Archive, ...) and the menu's lists (Schedule,
+   * Standings, the account). Pages opened from them (a weekend, a driver, a tile's page) have their own header.
+   */
+  function topbarShown() {
+    return (screen === 'browse' && !!currentPage && !!currentPage.root) || (screen === 'list' && listTab != null);
+  }
+
+  function syncTopbar() {
+    $('topbar').classList.toggle('hidden', !topbarShown());
+    $('screen-list').classList.toggle('has-topbar', screen === 'list' && listTab != null);
+    $('screen-browse').classList.toggle('root-page', !!currentPage && !!currentPage.root);
+  }
+
+  /** The top bar's items, row 0 of the menu pages' focus grids. */
+  function navRow() { return Array.prototype.slice.call($('topnav').children); }
+
+  function tabIndex(key) {
+    for (var i = 0; i < navTabs.length; i++) if (navTabs[i].key === key) return i;
+    return -1;
+  }
+
+  /** The tab whose page shows now, or -1. */
+  function shownTab() {
+    if (screen === 'list') return listTab != null ? tabIndex(listTab) : -1;
+    return screen === 'browse' && currentPage && currentPage.root ? currentTab : -1;
+  }
+
+  function inNav() { var cur = grid && grid.current(); return !!cur && cur._tab != null; }
+
+  /**
+   * A page or list drawn while the focus is in the top bar keeps it on the tab the viewer is on: a tab that finishes
+   * loading after the viewer glided past it must not pull the focus back to itself. g: the new grid (row 0 the bar).
+   */
+  function keepNavCursor(g) {
+    if (navCursor < 0 || navCursor >= g.rows[0].length) return false;
+    if (!navHold && navSwitchTimer == null && g.r !== 0) return false;
+    g.r = 0;
+    g.c[0] = navCursor;
+    return true;
+  }
+
+  /** BACK in a menu page's content: the focus goes up to the top bar (BACK there goes back or exits). */
+  function backToNav() {
+    if (!topbarShown() || !grid || inNav()) return false;
+    var bar = grid.rows[0], tab = shownTab();
+    if (!bar || !bar[0] || bar[0]._tab == null || tab < 0) return false;
+    grid.r = 0;
+    grid.c[0] = tab;
+    navHold = true;
+    navCursor = tab;
+    grid.apply();
+    return true;
+  }
+
+  /**
+   * Keys on the top bar. ◀ ▶ highlight the next tab, which opens by itself once the presses stop (the focus stays in
+   * the bar). ▼ goes into the page (opening a highlighted tab at once); OK opens the highlighted tab with the focus in
+   * its page, or goes into the page shown. Signing in is never opened by gliding past it.
+   */
+  function navKey(key) {
+    var i = grid.current()._tab, pending = navSwitchTimer != null;
+    if (key === K.LEFT || key === K.RIGHT) {
+      if (!grid.handle(key)) return true;
+      var next = navCursor = grid.current()._tab;
+      clearTimeout(navSwitchTimer);
+      navSwitchTimer = null;
+      if (navTabs[next] && navTabs[next].glide !== false && next !== shownTab()) {
+        navSwitchTimer = setTimeout(function () {
+          navSwitchTimer = null;
+          var now = grid && grid.current();
+          if (!now || now._tab !== next || dialog) return;
+          openTab(next, { keepNavFocus: true });
+        }, NAV_SWITCH_MS);
+      }
+      return true;
+    }
+    if (key !== K.DOWN && key !== K.ENTER) return false;
+    clearTimeout(navSwitchTimer);
+    navSwitchTimer = null;
+    navHold = false;
+    navCursor = -1;
+    if (pending || (key === K.ENTER && (i !== shownTab() || grid.rows.length < 2))) { openTab(i); return true; }
+    if (grid.rows.length > 1) {
+      grid.r = grid.home || 1;
+      grid.apply();
+    }
+    return true;
+  }
+
   function exitApp() {
     Caps.crashEnd();
     try { tizen.application.getCurrentApplication().exit(); } catch (e) { /* desktop */ }
@@ -133,9 +339,11 @@
 
   /** Remembers the current screen (its DOM stays intact) so BACK can return to it. */
   function snapshot() {
-    var s = screen, g = grid;
+    var s = screen, g = grid, tab = listTab;
     return function () {
       show(s);
+      listTab = tab;
+      syncTopbar();
       grid = g;
       // Its page finished loading while another screen was up (a video resumed at start-up): load it now.
       if (s === 'browse' && currentPage && currentPage.dropped) return renderPage(currentPage);
@@ -275,9 +483,9 @@
       var home = find(/^home$/i), season = find(/season/i);
       seasonUri = season ? season.uri : null;
       seasonTitle = season ? season.title : '';
-      navTabs = [{ title: 'Home', kind: 'home', load: home ? page(home.uri) : byId(F1Api.HOME_PAGE_ID) }];
-      if (season) navTabs.push({ title: 'Schedule', run: function () { openCalendar(season.uri); } });
-      navTabs.push({ title: 'Standings', run: function () { openStandings(); } });
+      navTabs = [{ title: 'Home', key: 'home', kind: 'home', load: home ? page(home.uri) : byId(F1Api.HOME_PAGE_ID) }];
+      if (season) navTabs.push({ title: 'Schedule', key: 'schedule', run: function () { openCalendar(season.uri); } });
+      navTabs.push({ title: 'Standings', key: 'standings', run: function () { openStandings(); } });
       menu.forEach(function (m) {
         if (m === home || m === season || /search/i.test(m.title)) return;
         navTabs.push({ title: m.title, load: page(m.uri) });
@@ -285,13 +493,14 @@
       if (!menu.length) navTabs.push({ title: 'Archive', load: byId(F1Api.ARCHIVE_PAGE_ID) });
       var who = Auth.profile();
       navTabs.push(Auth.token()
-        ? { title: who.firstName || 'Account', account: true, run: openAccount }
-        : { title: 'Sign in', account: true, run: function () { showLogin(null, function () { show('browse'); openTab(0); }); } });
+        ? { title: who.firstName || 'Account', key: 'account', account: true, run: function () { openAccount(); } }
+        : { title: 'Sign in', account: true, glide: false, run: function () { showLogin(null, function () { show('browse'); openTab(0); }); } });
 
       var nav = $('topnav');
       nav.innerHTML = '';
       navTabs.forEach(function (t, i) {
         var e = el('div', 'nav-item' + (t.account ? ' account' : ''), t.title);
+        if (t.account) e.setAttribute('data-initial', (Auth.token() && t.title.charAt(0)) || '');
         e._tab = i;
         nav.appendChild(e);
       });
@@ -302,7 +511,7 @@
 
   function markLive(on) {
     Array.prototype.forEach.call($('topnav').children, function (e) {
-      if (/^(Home|Schedule)$/.test(e.textContent)) e.classList.toggle('has-live', !!on);
+      if (e.textContent === 'Home') e.classList.toggle('has-live', !!on);   // Schedule has no dot: Home leads to what is live
     });
   }
 
@@ -311,10 +520,16 @@
     for (var j = 0; j < items.length; j++) items[j].classList.toggle('active', j === i);
   }
 
-  function openTab(i) {
+  /** opts.keepNavFocus: opened by gliding along the top bar, which keeps the focus. */
+  function openTab(i, opts) {
     var t = navTabs[i], from = currentTab;
+    clearTimeout(navSwitchTimer);
+    navSwitchTimer = null;
+    navHold = !!(opts && opts.keepNavFocus);
+    if (!navHold) navCursor = -1;
     // BACK from a tab goes to the tab it was opened from, or Home; BACK on Home exits.
     backStack = [];
+    markTab(i);
     if (t.run) {
       backStack.push(function () { show('browse'); openTab(from); });
       return t.run();
@@ -330,6 +545,7 @@
   // browse (rails)
 
   function openPage(title, load) {
+    navCursor = -1;
     var prev = currentPage, focus = grid ? { r: grid.r, c: grid.c.slice() } : null;
     backStack.push(function () { show('browse'); currentPage = prev; renderPage(prev, focus); });
     currentPage = { title: title, load: load };
@@ -337,6 +553,7 @@
   }
 
   function renderPage(pg, focus) {
+    syncTopbar();
     $('page-title').textContent = pg.root ? '' : pg.title;
     var rails = $('rails');
     rails.innerHTML = '';
@@ -371,7 +588,32 @@
     var weekend = F1Api.scheduleFrom(containers);
     if (weekend && weekend.events.length) list.unshift(weekendRail(weekend));
     if (pg.kind === 'home') markLive(weekend && weekend.events.some(function (ev) { return status(ev) === 'live'; }));
+    preferHeroArt(list);
     return list;
+  }
+
+  /**
+   * The same video in two rails often has two pictures (a session card, and a clean landscape photo). The showcase
+   * takes the other one when its tile's own picture is the card, so it doesn't repeat the thumbnail.
+   */
+  function preferHeroArt(list) {
+    var seen = {};
+    list.forEach(function (r) {
+      r.tiles.forEach(function (t) {
+        if (!t.contentId || !t.image) return;
+        (seen[t.contentId] = seen[t.contentId] || []).push(t);
+      });
+    });
+    Object.keys(seen).forEach(function (id) {
+      var tiles = seen[id];
+      tiles.forEach(function (t) {
+        t.heroImage = null;
+        for (var i = 0; i < tiles.length; i++) {
+          var o = tiles[i].image;
+          if (o !== t.image && /landscape_hero/.test(o) && !/landscape_hero/.test(t.image)) t.heroImage = o;
+        }
+      });
+    });
   }
 
   /** Compare rail contents separately from their live/upcoming badges. */
@@ -395,13 +637,15 @@
       var fresh = [];
       list.forEach(function (r) { fresh = fresh.concat(r.tiles); });
       Array.prototype.forEach.call($('rails').querySelectorAll('.tile'), function (e, i) { if (fresh[i]) updateTile(e, fresh[i]); });
+      var cur = grid.current();
+      if (cur && cur._tile) updateBrowseHero(cur._tile, cur._rail);
     }).catch(function () { /* keep what is shown */ });
   }
 
   /** After a refresh: the focus on the tile it was on, wherever that has moved; else the same place. */
   function sameTileFocus(list) {
     var focus = { r: grid.r, c: grid.c.slice() }, cur = grid.current(), t = cur && cur._tile;
-    var key = t && (t.contentId || t.uri);
+    var key = t && (t.contentId || t.uri), top = railTop();
     if (!key) return focus;
     // Its rail's title, to prefer the same tile in the same rail when a video is in two rails.
     var oldRail = cur.parentNode && cur.parentNode.parentNode, oldTitle = oldRail && oldRail.querySelector('.rail-title');
@@ -410,7 +654,7 @@
     list.forEach(function (rail, r) {
       rail.tiles.forEach(function (tile, c) {
         if ((tile.contentId || tile.uri) !== key) return;
-        if (!best || (rail.title === railTitle && best.title !== railTitle)) best = { r: r + 1, c: c, title: rail.title };
+        if (!best || (rail.title === railTitle && best.title !== railTitle)) best = { r: r + top, c: c, title: rail.title };
       });
     });
     if (best) { focus.r = best.r; focus.c[best.r] = best.c; }
@@ -441,6 +685,8 @@
       var items = inner || (c.metadata && c.metadata.contentType ? [c] : []);
       var label = (c.metadata && (c.metadata.label || c.metadata.title)) || '';
       var tiles = items.map(toTile).filter(function (t) { return t && (t.contentId || t.uri); });
+      // F1's CMS names its top rail after the component ("Home Super Hero Carousel").
+      if (/^Home\s+Super\s+Hero\b/i.test(label)) label = 'Featured';
       if (tiles.length) out.push({ title: inner ? label : '', tiles: tiles });
     });
     // A page of bare items (no rails) becomes one rail.
@@ -455,15 +701,28 @@
     var action = (item.actions && item.actions[0]) || {};
     var emf = m.emfAttributes || {};
     var sub = [emf.Meeting_Name || emf.Global_Title, m.contentSubtype].filter(Boolean).join(' · ');
+    var title = m.titleBrief || m.title || '';
     return {
-      title: m.titleBrief || m.title || '',
+      title: title,
       sub: sub,
+      desc: distinctText([m.longDescription, m.shortDescription], title),
+      duration: m.uiDuration || '',
       image: m.pictureUrl,
       contentId: m.contentType === 'VIDEO' ? (m.contentId || item.id) : null,
       uri: action.uri && /\/PAGE\//.test(action.uri) ? action.uri : null,
       badge: m.contentSubtype === 'LIVE' ? { text: 'LIVE', cls: 'live' } : null,
       raw: item
     };
+  }
+
+  /** The first of texts that says more than the title (F1 describes "Practice 2" as "Practice 2"), or ''. */
+  function distinctText(texts, title) {
+    var same = String(title || '').trim().toLowerCase();
+    for (var i = 0; i < texts.length; i++) {
+      var t = String(texts[i] || '').trim();
+      if (t && t.toLowerCase() !== same) return t;
+    }
+    return '';
   }
 
   /** "This weekend" rail from the page's broadcast schedule; focus lands on live/next. */
@@ -488,6 +747,7 @@
     return {
       title: ev.title,
       sub: [ev.series, dayDate(ev.start) + ' ' + hhmm(ev.start)].filter(Boolean).join(' · '),
+      desc: ev.desc || '',
       image: ev.pictureUrl,
       contentId: ev.contentId,
       badge: badge,
@@ -523,46 +783,91 @@
         tile.appendChild(el('div', 'tile-title', t.title));
         if (t.sub) tile.appendChild(el('div', 'tile-sub', t.sub));
         tile._tile = t;
+        tile._rail = rail.title;
         track.appendChild(tile);
         return tile;
       });
     });
-    if (!focus && rails[0].focus != null) focus = { r: 1, c: [0, rails[0].focus] };
+    if (!focus && rails[0].focus != null) {
+      focus = { r: railTop(), c: [] };
+      focus.c[focus.r] = rails[0].focus;
+    }
     buildBrowseGrid(rows, focus);
   }
 
-  /** Row 0 is the top nav; rails follow. */
+  /** The first rail's row in the browse grid: 1 under the top bar (row 0) on the menu's pages, else 0. */
+  function railTop() { return currentPage && currentPage.root ? 1 : 0; }
+
+  /** On the menu's pages row 0 is the top bar; rails follow. Pages opened from a tile have only their rails. */
   function buildBrowseGrid(railRows, focus) {
-    var navRow = Array.prototype.slice.call($('topnav').children);
-    grid = new Focus.Grid([navRow].concat(railRows), {
+    var top = railTop();
+    grid = new Focus.Grid(top ? [navRow()].concat(railRows) : railRows, {
       onSelect: function (e) {
         if (e._tab != null) return openTab(e._tab);
         selectTile(e._tile);
       },
       onMove: function (r, c, e) {
-        if (r === 0) return;
+        if (e._tab != null) { navCursor = e._tab; return; }
+        navHold = false;
+        navCursor = -1;
+        updateBrowseHero(e._tile, e._rail);
         var track = e.parentNode;
-        track.style.transform = 'translateX(' + (-Math.max(0, c - 1) * 408) + 'px)';
-        var inner = document.querySelector('.rails-inner');
-        var rail = track.parentNode;
-        if (inner) inner.style.transform = 'translateY(' + (-Math.max(0, rail.offsetTop - 20)) + 'px)';
+        track.style.transform = 'translate3d(' + (-Math.max(0, c - 1) * 408) + 'px, 0, 0)';
+        if (inner) shiftY(inner, -Math.max(0, track.parentNode._top - 20));
       }
     });
-    grid.r = railRows.length ? 1 : 0;
+    // Each rail's place, read once now rather than after every focus change.
+    var inner = document.querySelector('.rails-inner');
+    railRows.forEach(function (row) { var rail = row[0] && row[0].parentNode.parentNode; if (rail) rail._top = rail.offsetTop; });
+    grid.home = railRows.length ? top : 0;   // where ▼ from the top bar goes
+    grid.r = grid.home;
     if (focus) {
-      grid.r = Math.min(focus.r, grid.rows.length - 1);
+      grid.r = Math.max(0, Math.min(focus.r, grid.rows.length - 1));
       for (var i = 0; i < grid.rows.length; i++) {
         if (focus.c[i] != null) grid.c[i] = Math.min(focus.c[i], grid.rows[i].length - 1);
       }
     }
-    var active = navTabs.indexOf(navTabs.filter(function (t) { return t.title === (currentPage && currentPage.title); })[0]);
-    if (active >= 0) grid.c[0] = active;
+    if (top && !keepNavCursor(grid)) {
+      if (navHold) grid.r = 0;   // gliding along the top bar: the focus stays there while the pages change
+      var active = navTabs.indexOf(navTabs.filter(function (t) { return t.title === (currentPage && currentPage.title); })[0]);
+      if (active >= 0) grid.c[0] = active;
+    }
+    // On the top nav the showcase has the tile the rails would focus (grid.apply calls no onMove there).
+    var first = railRows.length && railRows[0][grid.c[top] || 0];
+    if (!railRows.length || (top && grid.r === 0)) updateBrowseHero(first && first._tile, first && first._rail);
     grid.apply();
   }
 
+  /**
+   * The showcase over the top of a root page (Home, the menu's pages): the focused tile's artwork (blurred as its
+   * tile is in spoiler-free mode), badge, rail, title and line. Pages opened from a tile keep their title instead.
+   */
+  function updateBrowseHero(tile, railTitle) {
+    var on = !!tile && !!(currentPage && currentPage.root);
+    $('screen-browse').classList.toggle('has-hero', on);
+    $('browse-hero').classList.toggle('hidden', !on);
+    if (!on) return;
+    var art = $('browse-hero-art'), src = artUrl(tile, 1280, 720, tile.heroImage), bg = src ? 'url("' + src + '")' : '';
+    art.classList.toggle('spoiler', !spoilerSafe(tile));
+    if (art._src !== bg) { art._src = bg; art.style.backgroundImage = bg; }
+    var meta = $('browse-hero-meta');
+    meta.innerHTML = '';
+    if (tile.badge) meta.appendChild(el('span', 'badge ' + tile.badge.cls, tile.badge.text));
+    if (railTitle) meta.appendChild(el('span', 'browse-hero-rail', railTitle));
+    $('browse-hero-title').textContent = tile.title;
+    var sub = tile.sub || '';
+    if (tile.duration && sub.indexOf(tile.duration) < 0) sub = sub ? sub + ' · ' + tile.duration : tile.duration;
+    $('browse-hero-sub').textContent = sub;
+    // F1's words can give the result away ("Verstappen wins in Abu Dhabi"): spoiler-free mode keeps them for what is safe.
+    var desc = $('browse-hero-desc'), text = spoilerSafe(tile) && tile.desc || '';
+    desc.textContent = text;
+    desc.classList.toggle('hidden', !text);
+  }
+
   /** Tiny thumbnails hide spoilers even if the TV draws a frame before applying the CSS blur. */
-  function artUrl(t, w, h) {
-    return spoilerSafe(t) ? F1Api.imageUrl(t.image, w, h) : F1Api.imageUrl(t.image, 32, 18);
+  function artUrl(t, w, h, image) {
+    image = image || t.image;
+    return spoilerSafe(t) ? F1Api.imageUrl(image, w, h) : F1Api.imageUrl(image, 32, 18);
   }
 
   function spoilerSafe(t) {
@@ -577,28 +882,161 @@
 
   // lists: calendar, weekend, account
 
+  /** The list screen while its list loads. tab: the menu's list it is (its top bar works meanwhile). */
+  function listLoading(title, sub, tab) {
+    show('list');
+    $('list-title').textContent = title;
+    $('list-sub').textContent = sub;
+    $('list-inner').innerHTML = '';
+    setListSide(false);
+    grid = null;
+    if (tab) tabLoading(tab);
+  }
+
+  /** A menu list that is loading: the top bar shows, with the focus on its tab (◀ ▶ glide on; nothing below yet). */
+  function tabLoading(key) {
+    listTab = key;
+    syncTopbar();
+    var i = Math.max(0, tabIndex(key));
+    markTab(i);
+    grid = new Focus.Grid([navRow()]);
+    grid.c[0] = i;
+    keepNavCursor(grid);
+    grid.apply();
+  }
+
+  /** The card beside the list (on: the list narrows to make room), emptied. */
+  function setListSide(on) {
+    var side = $('list-side');
+    side.innerHTML = '';
+    side._card = null;
+    side.classList.toggle('hidden', !on);
+    $('screen-list').classList.toggle('list-split', !!on);
+    clearTimeout(sideImageTimer);
+  }
+
+  /** The side card's parts, built once per list: a 16:9 picture (or a settings preview), then its words. */
+  function sideCard() {
+    var side = $('list-side');
+    if (side._card) return side._card;
+    var card = el('div', 'side-card'), art = card.appendChild(el('div', 'side-art empty')), body = el('div', 'side-body');
+    var c = { art: art, img: art.appendChild(el('div', 'side-img')), pv: art.appendChild(el('div', 'side-preview')),
+      eyebrow: body.appendChild(el('div', 'side-eyebrow')), title: body.appendChild(el('div', 'side-title')),
+      sub: body.appendChild(el('div', 'side-sub')), facts: body.appendChild(el('div', 'side-facts')),
+      badge: body.appendChild(el('span', 'side-badge hidden')),
+      note: body.appendChild(el('div', 'side-note')) };
+    card.appendChild(body);
+    side.innerHTML = '';
+    side.appendChild(card);
+    side._card = c;
+    return c;
+  }
+
   /**
-   * Renders a vertical list. rows: [{ day } | { when, what, sub, badge, badgeCls, past, info, run }].
+   * The side card's picture: blanked at once, the new one asked for after the focus rests 120 ms (quick presses
+   * through the list fetch nothing), then faded in.
+   */
+  var sideImageTimer = null;
+  function sideImage(c, url, blur) {
+    var bg = url ? 'url("' + url + '")' : '';
+    c.pv.innerHTML = '';
+    // Blurred at once (a spoiler never shows sharp, even for a moment); sharp again only with the next picture.
+    if (blur) c.img.classList.add('spoiler');
+    if (c.img._bg === bg) return;
+    c.img._bg = bg;
+    c.art.classList.toggle('empty', !url);
+    c.img.classList.add('fading');
+    clearTimeout(sideImageTimer);
+    sideImageTimer = setTimeout(function () {
+      c.img.style.backgroundImage = bg;
+      c.img.classList.toggle('spoiler', !!blur);
+      c.img.classList.remove('fading');
+    }, 120);
+  }
+
+  /** The side card's words; badge: [text, 'live' or ''] or null. */
+  function sideText(c, eyebrow, title, sub, badge, note) {
+    c.eyebrow.textContent = eyebrow || '';
+    c.title.textContent = title || '';
+    c.sub.textContent = sub || '';
+    c.badge.textContent = badge ? badge[0] : '';
+    c.badge.className = 'side-badge' + (badge && badge[1] ? ' ' + badge[1] : '') + (badge && badge[0] ? '' : ' hidden');
+    c.note.textContent = note || '';
+    c.facts.innerHTML = '';
+  }
+
+  /** A small flag image before an element's words (a country's weekend); it goes away if the picture can't load. */
+  function prependFlag(target, url, cls) {
+    if (!url) return;
+    var img = document.createElement('img');
+    img.className = 'flag ' + (cls || '');
+    img.alt = '';
+    img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); };
+    img.src = url;
+    target.insertBefore(img, target.firstChild);
+  }
+
+  /** Lines under the card's words: [label, value] (label '' for a plain line); missing values are left out. */
+  function sideFacts(c, lines) {
+    c.facts.innerHTML = '';
+    lines.forEach(function (l) {
+      if (!l[1]) return;
+      var row = el('div', 'side-fact');
+      if (l[0]) row.appendChild(el('span', 'side-fact-label', l[0] + ': '));
+      row.appendChild(document.createTextNode(l[1]));
+      c.facts.appendChild(row);
+    });
+  }
+
+  /**
+   * Renders a vertical list. rows: [{ day } | { when, what, sub, badge, badgeCls, past, info, run }], and for
+   * standings and results: colour (team), img (headshot; code shows without one), pct (points as a share of the
+   * leader's), delta (gap to the leader), featured, icon (an iconSvg name), cls.
+   * spec.tab: the menu's list this is ('schedule', 'standings', 'account'): the top bar shows and is row 0 of the
+   * grid. spec.side(row): fills the card beside the list for the focused row (the list narrows for it).
    * focusIndex is the index into the focusable rows.
    */
   var listSerial = 0;   // which list shows (a late answer must not redraw another one)
   function renderList(spec, focusIndex) {
     listSerial++;
     show('list');
+    listTab = spec.tab || null;
+    syncTopbar();
     $('list-title').textContent = spec.title;
+    prependFlag($('list-title'), spec.flag, 'title-flag');
     $('list-sub').textContent = spec.sub || '';
-    var hero = F1Api.imageUrl(spec.image, 1920, 1080);
-    $('list-hero').style.backgroundImage = hero ? 'url("' + hero + '")' : '';
-    var inner = $('list-inner');
+    setListSide(!!spec.side);
+    var inner = $('list-inner'), body = $('list-body');
     inner.innerHTML = '';
     inner.style.transform = '';
+    body.classList.remove('scrolled');
     if (spec.header) inner.appendChild(spec.header);
     var rows = [];
     spec.rows.forEach(function (row) {
       if (row.day) return inner.appendChild(el('div', 'list-day', row.day));
+      // A switch between views of the list (Standings: Drivers | Constructors): one focus row, its choices side by side.
+      if (row.choices) {
+        var sw = el('div', 'list-switch'), cells = [];
+        row.choices.forEach(function (ch) {
+          var b = el('div', 'list-choice' + (ch.on ? ' on' : ''), ch.label);
+          b._row = ch;
+          b._anchor = sw;
+          sw.appendChild(b);
+          cells.push(b);
+        });
+        inner.appendChild(sw);
+        return rows.push(cells);
+      }
       var compact = row.colour !== undefined || row.img !== undefined;
-      var e = el('div', 'list-row' + (row.past ? ' past' : '') + (row.info ? ' info' : '') + (compact ? ' compact' : ''));
-      e.appendChild(el('div', 'when', row.when || ''));
+      var e = el('div', 'list-row' + (row.past ? ' past' : '') + (row.info ? ' info' : '') + (compact ? ' compact' : '') +
+        (row.featured ? ' featured' : '') + (row.cls ? ' ' + row.cls : ''));
+      if (row.icon) {
+        var icon = el('div', 'row-icon');
+        icon.innerHTML = iconSvg(row.icon);
+        e.appendChild(icon);
+      } else {
+        e.appendChild(el('div', 'when', row.when || ''));
+      }
       if (row.colour !== undefined) {
         var bar = el('div', 'row-colour');
         if (row.colour) bar.style.background = row.colour;
@@ -607,34 +1045,64 @@
       if (row.img !== undefined) {
         var face = el('div', 'row-face');
         if (row.img) face.style.backgroundImage = 'url("' + row.img + '")';
+        else if (row.code) monogram(face, row.code, row.colour);
         e.appendChild(face);
       }
       var what = el('div', 'what', row.what);
+      if (row.flag) prependFlag(what, row.flag, 'row-flag');
       if (row.sub) what.appendChild(el('small', '', row.sub));
       e.appendChild(what);
+      if (row.delta) e.appendChild(el('div', 'row-delta', row.delta));
       if (row.badge) e.appendChild(el('div', 'badge ' + (row.badgeCls || ''), row.badge));
+      if (row.pct != null) {
+        var progress = el('div', 'row-progress');
+        progress.style.width = Math.max(0, Math.min(100, row.pct)) + '%';
+        progress.style.background = row.colour || '#8e90a0';
+        e.appendChild(progress);
+      }
       inner.appendChild(e);
       if (row.run) { e._row = row; rows.push([e]); }
     });
-    grid = new Focus.Grid(rows, {
-      onSelect: function (e) { e._row.run(rows.indexOf(rows.filter(function (r) { return r[0] === e; })[0])); },
+    var tabRow = spec.tab ? navRow() : null, first = tabRow ? 1 : 0, sizes = { view: 0 };
+    measureRows(sizes, rows, body);
+    grid = new Focus.Grid(tabRow ? [tabRow].concat(rows) : rows, {
+      onSelect: function (e) {
+        if (e._tab != null) return openTab(e._tab);
+        for (var i = 0; i < rows.length; i++) if (rows[i].indexOf(e) >= 0) return e._row.run(i);
+      },
       onMove: function (r, c, e) {
-        var top = e.offsetTop, view = $('list-body').clientHeight;
-        var y = spec.header ? top + e.offsetHeight - view + 40 : top - view / 2 + 60;
-        inner.style.transform = 'translateY(' + (-Math.max(0, y)) + 'px)';
+        if (e._tab != null) { navCursor = e._tab; return; }   // the top bar: the list stays as it is
+        navHold = false;
+        navCursor = -1;
+        var top = rowTop(e), view = measureRows(sizes, rows, body) || body.clientHeight;
+        var y = Math.max(0, spec.header ? top + rowHeight(e) - view + 40 : top - view / 2 + 60);
+        shiftY(inner, -y);
+        body.classList.toggle('scrolled', y > 0);
+        if (e._row && e._row.choose && !e._row.on) return e._row.choose();   // ◀ ▶ on a switch: that view at once
         if (spec.onFocus) spec.onFocus(e._row);
+        if (spec.side) spec.side(e._row);
       }
     });
-    grid.r = Math.max(0, Math.min(focusIndex || 0, rows.length - 1));
+    // A switch row's column is its chosen view.
+    rows.forEach(function (row, i) {
+      row.forEach(function (e, j) { if (e._row && e._row.choose && e._row.on) grid.c[i + first] = j; });
+    });
+    var at = Math.max(0, Math.min(focusIndex || 0, rows.length - 1));
+    grid.home = rows.length ? at + first : 0;   // where ▼ from the top bar goes
+    grid.r = tabRow && navHold ? 0 : grid.home;
+    if (tabRow) {
+      grid.c[0] = Math.max(0, tabIndex(spec.tab));
+      markTab(grid.c[0]);
+      keepNavCursor(grid);
+    }
     grid.apply();
+    // The card is for the row the list would focus, also while the focus is on the top bar.
+    var cur = grid.current();
+    if (spec.side && !(cur && cur._row)) spec.side(rows.length ? rows[at][0]._row : null);
   }
 
   function openCalendar(seasonUri) {
-    show('list');
-    $('list-title').textContent = 'Schedule';
-    $('list-sub').textContent = 'Loading the calendar…';
-    $('list-inner').innerHTML = '';
-    grid = null;
+    listLoading('Schedule', 'Loading the calendar…', 'schedule');
     var seq = navSeq;
     F1Api.pageByUri(seasonUri).then(function (containers) {
       if (seq !== navSeq) return;   // the viewer went back meanwhile
@@ -671,26 +1139,50 @@
       rows.push({
         when: mt.test ? 'Testing' : (mt.round ? 'Round ' + mt.round : ''),
         what: mt.country || mt.name,
+        flag: F1Api.flagUrl(mt.countryKey),
         sub: mt.name + (dated ? ' · ' + dateRange(mt.start, mt.end) : ''),
         badge: !dated ? '' : current ? 'This weekend' : past ? 'Replays' : until(mt.start).replace(/^in /, ''),
-        badgeCls: current ? 'live' : '',
+        badgeCls: current ? 'on' : '',   // highlighted, not red: red means a broadcast is live
         past: past,
+        mt: mt,
         run: function (idx) {
           backStack.push(function () { showCalendar(meetings, idx); });
           openWeekend(mt);
         }
       });
     });
-    var sub = rows.length ? seasonLabel() + ' · times in your local time zone' : 'No race weekends listed yet';
-    renderList({ title: 'Schedule', sub: sub, rows: rows }, focusIndex != null ? focusIndex : focus < 0 ? rows.length - 1 : focus);
+    var sub = rows.length ? seasonLabel() : 'No race weekends listed yet';
+    renderList({ title: 'Schedule', sub: sub, rows: rows, tab: 'schedule', side: function (row) {
+      if (row && row.mt) meetingSide(row.mt, row.badge ? [row.badge, row.badgeCls] : null);
+    } }, focusIndex != null ? focusIndex : focus < 0 ? rows.length - 1 : focus);
+  }
+
+  /** A race weekend in the side card: its artwork, round, country, name and dates, and how it stands. */
+  function meetingSide(mt, badge, note) {
+    var c = sideCard();
+    sideImage(c, F1Api.imageUrl(mt.pictureUrl, 960, 540));
+    sideText(c, mt.test ? 'Testing' : mt.round ? 'Round ' + mt.round : seasonLabel(), mt.country || mt.name,
+      mt.officialName || mt.name, badge, note);
+    prependFlag(c.title, F1Api.flagUrl(mt.countryKey), 'side-flag');
+    // "Lusail, near Doha"; no "near" when it only repeats the place or the country.
+    var near = mt.near && mt.near !== mt.circuit && mt.near !== mt.country ? ', near ' + mt.near : '';
+    sideFacts(c, [['', mt.start ? dateRange(mt.start, mt.end) : ''], ['Place', mt.circuit ? mt.circuit + near : ''],
+      ['Track length', mt.trackKm ? mt.trackKm + ' km' : ''], ['Race laps', mt.laps]]);
+  }
+
+  /** How a weekend stands: [badge text, class], as the calendar shows it. */
+  function meetingStatus(mt) {
+    if (!mt.start) return null;
+    var now = Date.now(), endDay = (mt.end || mt.start) + 86400000;
+    if (mt.start <= now && now < endDay) return ['This weekend', 'on'];
+    return endDay <= now ? ['Replays', ''] : [until(mt.start).replace(/^in /, ''), ''];
   }
 
   function openWeekend(mt) {
-    show('list');
-    $('list-title').textContent = mt.country || mt.name;
-    $('list-sub').textContent = 'Loading…';
-    $('list-inner').innerHTML = '';
-    grid = null;
+    listLoading(mt.country || mt.name, 'Loading…');
+    prependFlag($('list-title'), F1Api.flagUrl(mt.countryKey), 'title-flag');
+    setListSide(true);
+    meetingSide(mt, meetingStatus(mt));
     var seq = navSeq;
     F1Api.pageByUri(mt.uri).then(function (containers) {
       if (seq !== navSeq) return;
@@ -714,6 +1206,7 @@
           badge: st === 'live' ? 'LIVE' : st === 'upcoming' ? until(ev.start) : 'Replay',
           badgeCls: st === 'live' ? 'live pulse' : '',
           past: st === 'done',
+          ev: ev,
           run: function (idx) {
             openFeeds(ev.contentId, scheduleTile(ev), function () { showWeekend(mt, sched, idx); });
           }
@@ -726,7 +1219,15 @@
         currentPage = { title: mt.country || mt.name, load: function () { return F1Api.pageByUri(mt.uri); } };
         renderPage(currentPage);
       } });
-      var spec = { title: mt.country || mt.name, sub: mt.name + ' · times in your local time zone', image: mt.pictureUrl, rows: rows };
+      var live = events.filter(function (ev) { return status(ev) === 'live'; }).length;
+      var summary = events.length ? events.length + (events.length === 1 ? ' broadcast' : ' broadcasts') + (live ? ' · ' + live + ' live now' : '') : '';
+      var spec = { title: mt.country || mt.name, flag: F1Api.flagUrl(mt.countryKey), sub: mt.name, rows: rows,
+        side: function (row) {
+          meetingSide(mt, live ? ['LIVE', 'live'] : meetingStatus(mt), summary);
+          // The highlighted broadcast's own picture (blurred in spoiler-free mode, as its tile is); else the weekend's.
+          var t = row && row.ev && row.ev.pictureUrl ? scheduleTile(row.ev) : null;
+          if (t) sideImage(sideCard(), artUrl(t, 960, 540), !spoilerSafe(t));
+        } };
       if (!events.length) spec.sub = 'No broadcast schedule published yet';
       renderList(spec, focusIndex != null ? focusIndex : focus < 0 ? 0 : focus);
   }
@@ -735,12 +1236,21 @@
 
   function place(n) { return 'P' + n; }
 
-  function openStandings(focus) {
-    show('list');
-    $('list-title').textContent = 'Standings';
-    $('list-sub').textContent = 'Loading…';
-    $('list-inner').innerHTML = '';
-    grid = null;
+  /** Points against the leader's: the share for the bar along a row, and the gap ("−98") from P2 on. */
+  function pointsShare(points, leader) {
+    var p = +points || 0, top = +leader || 0;
+    return { pct: top > 0 ? Math.round(100 * p / top) : 0, delta: top > p ? '−' + (Math.round((top - p) * 10) / 10) : '' };
+  }
+
+  /*
+   * The championship standings: the graph, a Drivers | Constructors switch (◀ ▶ change the list at once, the data is
+   * loaded) and the chosen list. kind: 'drivers' or 'teams' (default: the one shown last). BACK from a driver or team
+   * returns to the same list and row.
+   */
+  var standingsKind = 'drivers';
+  function openStandings(focus, kind) {
+    if (kind) standingsKind = kind;
+    listLoading('Standings', 'Loading…', 'standings');
     var seq = navSeq;
     Promise.all([Stats.driverStandings(), Stats.constructorStandings(), Stats.lastRace(), Stats.driverInfo(F1Api.state.ascendon)])
       .then(function (all) {
@@ -748,34 +1258,44 @@
         var ds = all[0], cs = all[1], last = all[2], info = all[3];
         var teamColour = {};
         ds.drivers.forEach(function (d) { var i = info[d.code]; if (i && i.colour) teamColour[d.teamId] = i.colour; });
-        var rows = [{
-          what: 'Championship battle', sub: 'How the points built up, round by round', badge: 'Graph',
-          run: function (idx) { backStack.push(function () { openStandings(idx); }); openBattle('drivers'); }
-        }, { day: 'Drivers' }];
-        ds.drivers.forEach(function (d) {
-          var i = info[d.code] || {};
-          rows.push({
-            when: place(d.pos), colour: i.colour || '', img: i.headshot || '',
-            what: d.first + ' ' + d.last, sub: d.team + (d.wins ? ' · ' + d.wins + (d.wins === 1 ? ' win' : ' wins') : ''),
-            badge: d.points + ' pts',
-            run: function (idx) {
-              backStack.push(function () { openStandings(idx); });
-              openDriver(d, i);
-            }
-          });
-        });
-        rows.push({ day: 'Constructors' });
-        cs.forEach(function (c) {
-          rows.push({
-            when: place(c.pos), colour: teamColour[c.id] || '', what: c.name,
-            sub: c.wins ? c.wins + (c.wins === 1 ? ' win' : ' wins') : '', badge: c.points + ' pts',
-            run: function (idx) {
-              backStack.push(function () { openStandings(idx); });
-              openTeam(c, ds.drivers, info);
-            }
-          });
-        });
-        renderList({ title: 'Standings', sub: seasonLabel() + (last ? ' · after round ' + last.round + ' (' + last.name + ')' : ''), rows: rows }, focus || 0);
+        var SWITCH = 1;   // the switch's place among the focusable rows (after the graph)
+        var reopen = function (idx) { var k = standingsKind; return function () { openStandings(idx, k); }; };
+        var choice = function (k, label) {
+          var go = function () { standingsKind = k; draw(SWITCH); };
+          return { label: label, on: standingsKind === k, choose: go, run: go };
+        };
+        var draw = function (at) {
+          var teams = standingsKind === 'teams';
+          var rows = [{
+            what: 'Championship battle', sub: 'How the points built up, round by round', badge: 'Graph', featured: true, icon: 'chart',
+            run: function (idx) { backStack.push(reopen(idx)); openBattle(teams ? 'teams' : 'drivers'); }
+          }, { choices: [choice('drivers', 'Drivers'), choice('teams', 'Constructors')] }];
+          if (!teams) {
+            var leader = ds.drivers.length ? ds.drivers[0].points : 0;
+            ds.drivers.forEach(function (d) {
+              var i = info[d.code] || {}, share = pointsShare(d.points, leader);
+              rows.push({
+                when: place(d.pos), colour: i.colour || '', img: i.headshot || '', code: d.code,
+                what: d.first + ' ' + d.last, sub: d.team + (d.wins ? ' · ' + d.wins + (d.wins === 1 ? ' win' : ' wins') : ''),
+                badge: d.points + ' pts', pct: share.pct, delta: share.delta,
+                run: function (idx) { backStack.push(reopen(idx)); openDriver(d, i); }
+              });
+            });
+          } else {
+            var teamLeader = cs.length ? cs[0].points : 0;
+            cs.forEach(function (c) {
+              var share = pointsShare(c.points, teamLeader);
+              rows.push({
+                when: place(c.pos), colour: teamColour[c.id] || '', what: c.name,
+                sub: c.wins ? c.wins + (c.wins === 1 ? ' win' : ' wins') : '', badge: c.points + ' pts', pct: share.pct, delta: share.delta,
+                run: function (idx) { backStack.push(reopen(idx)); openTeam(c, ds.drivers, info); }
+              });
+            });
+          }
+          renderList({ title: 'Standings', sub: seasonLabel() + (last ? ' · after round ' + last.round + ' (' + last.name + ')' : ''), rows: rows,
+            tab: 'standings' }, at);
+        };
+        draw(focus || 0);
       })
       .catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the standings: ' + e.message; });
   }
@@ -783,7 +1303,7 @@
   function openTeam(team, drivers, info, focus) {
     var rows = drivers.filter(function (d) { return d.teamId === team.id; }).map(function (d) {
       var i = info[d.code] || {};
-      return { when: place(d.pos), colour: i.colour || '', img: i.headshot || '', what: d.first + ' ' + d.last,
+      return { when: place(d.pos), colour: i.colour || '', img: i.headshot || '', code: d.code, what: d.first + ' ' + d.last,
         sub: d.wins ? d.wins + (d.wins === 1 ? ' win' : ' wins') : '', badge: d.points + ' pts',
         run: function (idx) { backStack.push(function () { openTeam(team, drivers, info, idx); }); openDriver(d, i); } };
     });
@@ -1009,6 +1529,13 @@
     if (key === K.BACK) return goBack();
   }
 
+  /** No headshot: the driver's three-letter code (drawn from data-code, so it adds no text) in a ring of the team colour. */
+  function monogram(face, code, colour) {
+    face.classList.add('mono');
+    face.setAttribute('data-code', code);
+    if (colour) face.style.borderColor = colour;
+  }
+
   function statTile(value, label) {
     var t = el('div', 'stat-tile');
     t.appendChild(el('div', 'stat-value', value));
@@ -1016,13 +1543,10 @@
     return t;
   }
 
-  function openDriver(d, info) {
+  /** focus: the race row to focus (BACK from its weekend). */
+  function openDriver(d, info, focus) {
     info = info || {};
-    show('list');
-    $('list-title').textContent = d.first + ' ' + d.last;
-    $('list-sub').textContent = 'Loading the season…';
-    $('list-inner').innerHTML = '';
-    grid = null;
+    listLoading(d.first + ' ' + d.last, 'Loading the season…');
     var seq = navSeq;
     Stats.driverSeason(d.id).then(function (races) {
       if (seq !== navSeq) return;
@@ -1030,6 +1554,7 @@
       var card = el('div', 'driver-card');
       var face = el('div', 'driver-face');
       if (info.headshot) face.style.backgroundImage = 'url("' + info.headshot + '")';
+      else if (d.code) monogram(face, d.code, info.colour);
       card.appendChild(face);
       var numberEl = el('div', 'driver-number', d.number || d.code);
       if (info.colour) numberEl.style.color = info.colour;
@@ -1045,6 +1570,8 @@
       tiles.appendChild(statTile(sum.dnfs, 'DNFs'));
       card.appendChild(tiles);
       var header = el('div', 'driver-header');
+      var glow = rgbaOf(info.colour, 0.22);   // the team colour, faint, behind the card
+      if (glow) header.style.setProperty('--team-glow', glow);
       header.appendChild(card);
       header.appendChild(el('div', 'chart-title', 'Points per round'));
       var chart = pointsChart(races, info.colour);
@@ -1061,8 +1588,9 @@
         rows.push({
           when: 'R' + r.round, what: r.name + '  ·  ' + (r.pending ? 'Grand Prix to come' : r.pos ? place(r.pos) : (r.posText === 'D' ? 'DSQ' : 'DNF')),
           sub: bits.concat(r.pos || r.pending ? [] : [r.status]).filter(Boolean).join(' · '),
-          badge: pts ? '+' + pts + ' pts' : '0 pts', badgeCls: r.pos === 1 ? 'live' : '',
-          round: r.round, run: function () {}
+          badge: pts ? '+' + pts + ' pts' : '0 pts',
+          cls: r.pos >= 1 && r.pos <= 3 ? 'podium-' + r.pos : '',
+          round: r.round, run: function (idx) { raceWeekend(r.round, function () { openDriver(d, info, idx); }); }
         });
       });
       renderList({
@@ -1070,9 +1598,28 @@
         sub: d.team + ' · #' + (d.number || '') + ' · ' + (d.nationality || ''),
         header: header, rows: rows,
         onFocus: function (row) { chart.highlight(row && row.round); }
-      }, 0);
+      }, focus || 0);
       chart.highlight(races.length ? races[races.length - 1].round : null);
     }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the season: ' + e.message; });
+  }
+
+  /**
+   * A race of the season on a driver's page: its weekend from the season's page (the round), with BACK (back) to the
+   * driver. A round F1 TV doesn't list (yet) says so.
+   */
+  function raceWeekend(round, back) {
+    var seq = navSeq, here = listSerial, y = /^\d{4}/.exec(seasonTitle);
+    seasonPage(y ? +y[0] : null).then(function (uri) {
+      return uri ? F1Api.pageByUri(uri).then(F1Api.seasonFrom) : [];
+    }).then(function (meetings) {
+      if (seq !== navSeq || here !== listSerial || dialog) return;   // the viewer moved on meanwhile
+      var mt = meetings.filter(function (m) { return !m.test && String(m.round) === String(round); })[0];
+      if (!mt) return toast('No videos for this weekend yet.', 4000);
+      backStack.push(back);
+      openWeekend(mt);
+    }).catch(function () {
+      if (seq === navSeq && here === listSerial) toast('No videos for this weekend yet.', 4000);
+    });
   }
 
   // Checks are silent. The page asks every 5 minutes from boot: with the launcher that is a local question (the
@@ -1284,7 +1831,7 @@
       rows: [
         { what: checkingUpdate ? 'Checking for updates…' : 'Check for updates now', run: checkForUpdateNow }
       ].concat(showTest ? [{ what: 'Test versions', sub: 'Get new versions before they are released to everyone.',
-        badge: u.channelFixed ? 'Always' : testing ? 'On' : 'Off', badgeCls: testing ? 'live' : '',
+        badge: u.channelFixed ? 'Always' : testing ? 'On' : 'Off', badgeCls: testing ? 'on' : '',
         run: function (idx) { setTestVersions(!testing, idx); } }] : []).concat([
         { day: 'Release notes' }
       ]).concat((u.releases || []).map(function (release) {
@@ -1303,21 +1850,28 @@
     var p = Auth.profile();
     var u = Updates.status(), site = u.page.replace(/^https:\/\//, '');
     var toggle = function (key, name, help) {
-      return { what: name, sub: help, badge: Settings.get(key) ? 'On' : 'Off', badgeCls: Settings.get(key) ? 'live' : '',
+      return { what: name, sub: help, preview: key, badge: Settings.get(key) ? 'On' : 'Off', badgeCls: Settings.get(key) ? 'on' : '',
         run: function (idx) { Settings.set(key, !Settings.get(key)); openAccount(idx); } };
     };
+    var marks = markerMode();
     renderList({
       title: (p.firstName + ' ' + p.lastName).trim() || 'Account',
       sub: p.product || 'F1 TV',
+      tab: 'account',
+      side: function (row) { settingsPreview(row ? row.preview : null); },
       rows: [
         { day: 'Settings' },
         toggle('spoilerFree', 'Spoiler-free mode', 'Blur replay and highlight artwork.'),
-        toggle('timing', 'Live timing overlay', 'Show the timing tower. Change its view under ▲ Watch options.')
+        { what: 'Seek bar markers', preview: 'timelineMarkers',
+          sub: 'Show Lights Out, Safety Cars and flags on the seek bar. Hide spoilers without blurring menus.',
+          badge: MARKER_NAMES[marks], badgeCls: marks !== 'off' ? 'on' : '',
+          run: function (idx) { Settings.set('timelineMarkers', cycleValue(MARKER_MODES, marks, 1)); openAccount(idx); } },
+        toggle('timing', 'Live timing overlay', 'Show the timing tower. Change its view in the player\'s Watch options.')
       ].concat(Player.hdrCapable() ? [
         toggle('hdr', '4K HDR', 'Play in 4K HDR where F1 offers it. Off: always SDR.')
       ] : []).concat([
         { day: 'Account' },
-        { what: 'Sign out of this TV', run: function () {
+        { what: 'Sign out of this TV', preview: 'account', run: function () {
           ask('Sign out?', 'You\'ll need to sign in again to watch.', [
             { label: 'Cancel', value: false }, { label: 'Sign out', value: true }
           ]).then(function (yes) {
@@ -1328,14 +1882,14 @@
           });
         } },
         { day: 'About' },
-        { what: 'Version ' + (u.current || '?'),
+        { what: 'Version ' + (u.current || '?'), preview: 'version',
           sub: u.available ? 'Update is available to v' + u.latest : (u.latest ? 'Up to date · ' : '') + site,
           run: function (idx) {
             backStack.push(function () { openAccount(idx); });
             testRow = false;   // a fresh visit: the test versions row only while they are on, or once typed again
             openVersion();
           } },
-        { what: 'Updates', sub: 'Automatic update checks and installation preferences.',
+        { what: 'Updates', sub: 'Automatic update checks and installation preferences.', preview: 'updates',
           badge: Settings.get('updates') === 'off' ? 'Off' : 'Automatic',
           run: function (idx) {
             var modes = ['automatic', 'off'];
@@ -1344,11 +1898,105 @@
             openAccount(idx);
           } }
       ]).concat([
-        { what: 'Playback on this TV', sub: capsSummary(), run: function (idx) { showCaps(idx); } }
+        { what: 'Playback on this TV', sub: capsSummary(), preview: 'caps', run: function (idx) { showCaps(idx); } }
       ]).concat(diagRows(openAccount)).concat([
         { info: true, what: 'Unofficial F1 TV app', sub: 'Not affiliated with Formula 1.' }
       ])
     }, focus || 0);
+  }
+
+  // The seek bar's marks (Settings timelineMarkers).
+  var MARKER_MODES = ['all', 'starts', 'off'];
+  var MARKER_NAMES = { all: 'All events', starts: 'Starts only', off: 'Off' };
+  function markerMode() { var m = Settings.get('timelineMarkers'); return MARKER_NAMES[m] ? m : 'all'; }
+
+  // A replay tile's artwork for the spoiler-free preview: a podium, drawn (no picture to fetch).
+  var PREVIEW_ART = '<svg class="pv-art{spoiler}" viewBox="0 0 360 203" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
+    '<rect width="360" height="203" fill="#27304a"/><rect y="100" width="360" height="103" fill="#171b27"/>' +
+    '<circle cx="64" cy="40" r="3" fill="#f5c542"/><circle cx="300" cy="30" r="3" fill="#f5c542"/><circle cx="240" cy="58" r="2.5" fill="#ffffff"/>' +
+    '<circle cx="120" cy="24" r="2.5" fill="#ffffff"/><circle cx="196" cy="16" r="3" fill="#e10600"/>' +
+    '<circle cx="180" cy="70" r="15" fill="#ff8000"/><rect x="164" y="84" width="32" height="34" rx="8" fill="#ff8000"/>' +
+    '<circle cx="90" cy="96" r="13" fill="#3671c6"/><rect x="76" y="108" width="28" height="30" rx="7" fill="#3671c6"/>' +
+    '<circle cx="270" cy="104" r="13" fill="#e8002d"/><rect x="256" y="116" width="28" height="28" rx="7" fill="#e8002d"/>' +
+    '<rect x="132" y="118" width="96" height="85" rx="4" fill="#e6e9f0"/><rect x="42" y="138" width="90" height="65" rx="4" fill="#b7bdca"/>' +
+    '<rect x="228" y="144" width="90" height="59" rx="4" fill="#b7bdca"/>' +
+    '<text x="180" y="170" font-size="40" font-weight="700" text-anchor="middle" fill="#0f1117">1</text>' +
+    '<text x="87" y="180" font-size="30" font-weight="700" text-anchor="middle" fill="#0f1117">2</text>' +
+    '<text x="273" y="184" font-size="30" font-weight="700" text-anchor="middle" fill="#0f1117">3</text></svg>';
+
+  function previewSummary(icon, main, sub) {
+    return '<div class="pv-summary"><div class="row-icon">' + iconSvg(icon) + '</div><div class="pv-summary-main">' + esc(main) +
+      '</div><div class="pv-summary-sub">' + esc(sub) + '</div></div>';
+  }
+
+  /** The account page's side card for the focused row: what that setting changes, drawn as it is set now. */
+  function settingsPreview(kind) {
+    var c = sideCard(), html = '', words = ['', '', ''];
+    var p = Auth.profile(), u = Updates.status();
+    if (kind === 'spoilerFree') {
+      var blur = !!Settings.get('spoilerFree');
+      html = '<div class="pv-tile">' + PREVIEW_ART.replace('{spoiler}', blur ? ' spoiler' : '') + '<span class="pv-badge">Replay</span></div>' +
+        '<div class="pv-caption">United States GP · Race</div>';
+      words = ['Spoiler-free mode', blur ? 'Artwork blurred' : 'Artwork as published',
+        blur ? 'Replays and highlights show their pictures blurred, so a podium photo gives nothing away. Live and upcoming sessions stay sharp.'
+          : 'Replay and highlight pictures show as F1 publishes them, podiums included.'];
+    } else if (kind === 'timelineMarkers') {
+      var mode = markerMode(), marks = '', keys = '';
+      if (mode !== 'off') {
+        marks += '<div class="osd-mark mark-start" style="left:18%"></div>';
+        keys += '<span class="pv-key tick">Lights Out</span>';
+      }
+      if (mode === 'starts') keys += '<span class="pv-key tick">Q1, Q2, Q3</span>';
+      if (mode === 'all') {
+        marks += '<div class="osd-mark mark-vsc" style="left:31%;width:3%"></div><div class="osd-mark mark-sc" style="left:52%;width:7%"></div>' +
+          '<div class="osd-mark mark-red" style="left:74%;width:4%"></div>';
+        keys += '<span class="pv-key" style="--pv-key:#ff9d00">Safety car</span><span class="pv-key" style="--pv-key:#f5c542">VSC</span>' +
+          '<span class="pv-key" style="--pv-key:#e10600">Red flag</span>';
+      }
+      html = '<div class="pv-seek"><div class="pv-time">1:12:40</div><div class="pv-bar"><div class="pv-played"></div>' + marks + '</div>' +
+        '<div class="pv-dot" style="left:46%"></div></div><div class="pv-legend">' + (keys || 'A plain bar: nothing marked.') + '</div>';
+      words = ['Seek bar markers', MARKER_NAMES[mode], mode === 'all' ? 'Lights out, each qualifying part, safety cars, VSCs and red flags, where timing data has them.'
+        : mode === 'starts' ? 'Only where sessions start: lights out and Q1 to Q3. Nothing about what happens in the race.'
+          : 'The seek bar shows only the time.'];
+    } else if (kind === 'timing') {
+      var on = !!Settings.get('timing'), rows = [['1', '#ff8000', 'NOR', 'Leader'], ['2', '#ff8000', 'PIA', '+1.234'], ['3', '#3671c6', 'VER', '+3.502'],
+        ['4', '#e8002d', 'LEC', '+5.871'], ['5', '#27f4d2', 'RUS', '+8.115']];
+      html = '<div class="pv-tower' + (on ? '' : ' off') + '">' + rows.map(function (r) {
+        return '<div class="pv-row"><span class="tw-pos">' + r[0] + '</span><span class="tw-bar" style="background:' + r[1] + '"></span>' +
+          '<span class="tw-tla">' + r[2] + '</span><span class="tw-val">' + r[3] + '</span></div>';
+      }).join('') + '</div><div class="pv-aside"><strong>' + (on ? 'On' : 'Off') + '</strong>' +
+        (on ? 'Along the left of the picture, like F1\'s broadcast tower.' : 'The picture stays clear; laps still show in the bar.') + '</div>';
+      words = ['Live timing overlay', on ? 'Tower shown' : 'Tower hidden', 'Positions and gaps for Formula 1 sessions, in step with the video.'];
+    } else if (kind === 'hdr') {
+      var hdr = !!Settings.get('hdr');
+      html = '<div class="pv-formats"><div class="pv-format ' + (hdr ? 'on' : 'dim') + '"><div class="pv-format-name">4K HDR</div>' +
+        '<div class="pv-format-note">2160p, 50 Hz, HLG where F1 offers it</div></div><div class="pv-format' + (hdr ? '' : ' on') + '">' +
+        '<div class="pv-format-name">SDR</div><div class="pv-format-note">Up to 1080p, 50 Hz</div></div></div>';
+      words = ['4K HDR', hdr ? '4K 50 Hz HLG' : 'SDR', hdr ? 'Full sessions and F1\'s shows play in 4K HDR where your subscription and this TV allow it; others in SDR.'
+        : 'Every video plays in SDR.'];
+    } else if (kind === 'account') {
+      html = previewSummary('person', (p.firstName + ' ' + (p.lastName || '')).trim() || 'Signed in', p.product || 'F1 TV');
+      words = ['Account', 'Signed in on this TV', 'Signing out asks for the code again before the next video.'];
+    } else if (kind === 'version') {
+      html = previewSummary('info', 'F1 TV ' + (u.current || '?'), u.available ? 'Update available: v' + u.latest : 'Up to date');
+      words = ['About', 'Version and release notes', 'What changed in each version, and a check for a new one.'];
+    } else if (kind === 'updates') {
+      var auto = Settings.get('updates') !== 'off';
+      html = previewSummary('update', auto ? 'Automatic' : 'Off', auto ? 'New versions download by themselves.' : 'Checks only when you ask.');
+      words = ['Updates', auto ? 'Automatic' : 'Off', auto ? 'A downloaded version is used when no video plays.' : 'Check for a new version under Version.'];
+    } else if (kind === 'caps') {
+      html = previewSummary('tv', capsSummary(), 'The ways of playing video this TV has managed.');
+      words = ['Playback on this TV', 'What the app has learned', 'Open to see each way of playing, or to forget and learn again.'];
+    } else if (kind === 'diag') {
+      var diagOn = typeof DiagUpload !== 'undefined' && DiagUpload.enabled();
+      html = previewSummary('pulse', diagOn ? 'Diagnostics on' : 'Diagnostics off', diagOn ? 'Diagnostics ID ' + DiagUpload.id() : 'Nothing is sent.');
+      words = ['Diagnostics', diagOn ? 'Sending' : 'Not sending', 'Playback and error data help fix problems on more TVs. No account details or titles.'];
+    }
+    c.img._bg = '';
+    c.img.style.backgroundImage = '';
+    c.art.classList.toggle('empty', !html);
+    c.pv.innerHTML = html;
+    sideText(c, words[0], words[1], '', null, words[2]);
   }
 
   // diagnostics (js/diag-upload.js): opt-in, explained before it starts
@@ -1363,20 +2011,20 @@
     if (typeof DiagUpload === 'undefined' || !DiagUpload.available()) return [];
     var on = DiagUpload.enabled(), stopped = DiagUpload.stopped(), id = DiagUpload.id(), last = DiagUpload.lastReference();
     var rows = [{ day: 'Diagnostics' },
-      { what: 'Send diagnostics', sub: stopped ? 'Stopped: the server didn\'t accept this TV. Turn on to start again with a new ID.'
+      { what: 'Send diagnostics', preview: 'diag', sub: stopped ? 'Stopped: the server didn\'t accept this TV. Turn on to start again with a new ID.'
         : on ? 'Playback and error data under an hashed ID. Diagnostics ID ' + id : 'Help fix problems on more TVs. See what is sent.',
-        badge: on ? 'On' : stopped ? 'Stopped' : 'Off', badgeCls: on ? 'live' : '',
+        badge: on ? 'On' : stopped ? 'Stopped' : 'Off', badgeCls: on ? 'on' : '',
         run: function (idx) {
           askDiagnostics(on ? 'Diagnostics are on' : 'Send diagnostics?',
             on ? [{ label: 'Keep on', value: null }, { label: 'Turn off', value: false }] : [{ label: 'Not now', value: null }, { label: 'Turn on', value: true }])
             .then(function (v) { if (v != null) DiagUpload.setEnabled(v); reopen(idx); });
         } }];
     if (on) {
-      rows.push({ what: 'Send a problem report', sub: last ? 'Last reference: ' + last : 'With a reference to mention when you tell about it.',
+      rows.push({ what: 'Send a problem report', preview: 'diag', sub: last ? 'Last reference: ' + last : 'With a reference to mention when you tell about it.',
         run: function (idx) { openReport(function () { reopen(idx); }); } });
     }
     if (on || DiagUpload.hasData()) {
-      rows.push({ what: 'Delete my diagnostics data', sub: DiagUpload.deletionPending() ? 'Deletion pending: tries again until the server confirms.' : 'Everything this TV sent; turns diagnostics off.',
+      rows.push({ what: 'Delete my diagnostics data', preview: 'diag', sub: DiagUpload.deletionPending() ? 'Deletion pending: tries again until the server confirms.' : 'Everything this TV sent; turns diagnostics off.',
         run: function (idx) {
           ask('Delete diagnostics data?', 'Deletes everything this TV has sent and turns diagnostics off.', [
             { label: 'Cancel', value: false }, { label: 'Delete', value: true }
@@ -1486,6 +2134,8 @@
     $('feeds-sub').textContent = 'Loading…';
     $('feeds-list').innerHTML = '';
     $('feeds-list').style.transform = '';
+    $('feeds-wrap').classList.remove('scrolled');
+    $('feeds-hint').classList.add('hidden');
     var hero = artUrl(tile, 1920, 1080);
     $('feeds-hero').style.backgroundImage = hero ? 'url("' + hero + '")' : '';
     $('feeds-hero').classList.toggle('spoiler', !spoilerSafe(tile));
@@ -1541,11 +2191,16 @@
       else if (ev && status(ev) === 'upcoming') subParts.push('Starts ' + when(ev.start));
       else if (m.uiDuration) subParts.push(m.uiDuration);
       $('feeds-sub').textContent = subParts.filter(Boolean).join(' · ');
-      var list = $('feeds-list');
+      var list = $('feeds-list'), wrap = $('feeds-wrap');
       feedsCtx.single = feeds.length === 1;
-      // Skip the feed picker for single-feed videos.
+      // Skip the feed picker for single-feed videos. Broadcast feeds and onboards under headings of their own (drawn
+      // from data-section above the feed, so the list holds only feeds).
+      var firstOnboard = -1;
+      feeds.forEach(function (f, i) { if (firstOnboard < 0 && isOnboard(f)) firstOnboard = i; });
       var rows = feedsCtx.single ? [] : feeds.map(function (f, i) {
         var e = el('div', 'feed');
+        var section = i === 0 && firstOnboard !== 0 ? 'Broadcast' : i === firstOnboard ? 'Driver onboards' : '';
+        if (section) { e.classList.add('section'); e.setAttribute('data-section', section); }
         e.appendChild(feedNumber(f));
         var name = el('span', 'feed-name', f.title);
         if (f.full) name.appendChild(el('small', '', f.full));
@@ -1555,10 +2210,18 @@
         list.appendChild(e);
         return [e];
       });
+      var sizes = { view: 0 };
+      measureRows(sizes, rows, wrap);
       grid = new Focus.Grid(rows, {
         onSelect: function (e) { chooseStart(e._i); },
-        onMove: function (r) { list.style.transform = 'translateY(' + (-Math.max(0, r - 5) * 72) + 'px)'; }
+        onMove: function (r, c, e) {
+          var view = measureRows(sizes, rows, wrap) || wrap.clientHeight;
+          var y = Math.max(0, rowTop(e) + rowHeight(e) / 2 - view / 2);
+          shiftY(list, -y);
+          wrap.classList.toggle('scrolled', y > 0);
+        }
       });
+      $('feeds-hint').classList.toggle('hidden', !rows.length);
       grid.apply();
       if (auto) {
         var feed = auto.feed > 0 && auto.feed < feeds.length ? auto.feed : 0;
@@ -1582,6 +2245,8 @@
       if (seq === navSeq) $('feeds-sub').textContent = 'Could not load: ' + e.message;
     });
   }
+
+  function isOnboard(f) { return !!(f && (f.onboard || f.num)); }
 
   /** Driver's racing number in the team colour (empty slot for non-driver feeds). */
   function feedNumber(f) {
@@ -3187,7 +3852,11 @@
     return null;
   }
 
+  var osdShown = false;   // the bar is up (the paused pill shows only without it)
+
   function showOsd() {
+    osdShown = true;
+    $('paused-pill').classList.add('hidden');
     $('osd').classList.remove('hidden');
     $('screen-player').classList.add('osd-visible');
     clearTimeout(osdTimer);
@@ -3229,6 +3898,7 @@
   function updateOsd() {
     mvFrames();
     if (screen !== 'player') return;
+    updatePausedPill();
     if (!loadingFeed) playbackProgress();
     if (!loadingFeed && !pending && uploading()) dplay('tick', Player.position(), Player.isPaused(), !!document.hidden);
     var pos = Player.position();
@@ -3243,45 +3913,134 @@
       if (!feedsCtx || feedsCtx.playing == null) {
         $('osd-progress').style.width = '0%';
         $('osd-buffer').style.width = '0%';
+        $('osd-thumb').style.left = '0%';
       }
+      $('osd-preview').classList.add('hidden');
+      renderMarkers(null);
       return;
     }
     var live = Player.isLive();
     var span = Math.max(1, r.end - r.start);
-    var pct = function (p) { return Math.max(0, Math.min(100, 100 * (p - r.start) / span)) + '%'; };
+    var share = function (p) { return Math.max(0, Math.min(100, 100 * (p - r.start) / span)); };
+    var pct = function (p) { return share(p) + '%'; };
+    renderMarkers(r);
     $('osd-progress').style.width = pct(pos);
     $('osd-buffer').style.width = pct(Player.bufferedEnd());
+    $('osd-thumb').style.left = pct(pos);
     var behind = live && !nearLive(pos, r);
     $('osd-live').classList.toggle('hidden', !live);
     $('osd-live').classList.toggle('behind', behind);
     $('osd-live').classList.toggle('focused', liveFocus);
-    $('osd-live').textContent = behind ? 'GO LIVE ▶▶' : 'LIVE';
+    $('osd-live').textContent = behind ? 'Watch live' : 'Live';
     var cur = posLabel(pos, r, live);
-    $('osd-pos').textContent = cur.clock ? cur.clock + (live ? '' : '  ·  ' + cur.main) : cur.main;
+    // Replays: the time into the video first, mirroring the duration on the right; then the time of day.
+    $('osd-pos').textContent = live ? (cur.clock || cur.main) : cur.main + (cur.clock ? '  ·  ' + cur.clock : '');
     $('osd-dur').textContent = live ? (behind ? cur.main + ' behind live' : '') : fmtTime(span);
 
     var info = Timing.label(timingState);
     $('osd-feed').textContent = [feedsCtx ? feedLabel(Player.stream()) : '', info].filter(Boolean).join('  ·  ');
 
-    var marker = $('osd-marker'), bubble = $('osd-bubble');
+    var marker = $('osd-marker'), bubble = $('osd-bubble'), preview = $('osd-preview'), hint = $('osd-hint');
     var shown = scrub || pending;
     if (shown) {
-      var lbl = posLabel(shown.pos, r, live);
-      marker.style.left = pct(shown.pos);
-      bubble.style.left = pct(shown.pos);
+      var lbl = posLabel(shown.pos, r, live), at = share(shown.pos), from = share(pos);
+      marker.style.left = at + '%';
+      // The stretch the jump covers, from the playhead to the chosen moment.
+      preview.style.left = Math.min(at, from) + '%';
+      preview.style.width = Math.abs(at - from) + '%';
+      preview.classList.remove('hidden');
       bubble.innerHTML = '';
-      bubble.appendChild(el('div', 'bubble-main', lbl.main));
-      if (shown.info) bubble.appendChild(el('div', 'bubble-info', shown.info));
-      if (lbl.clock) bubble.appendChild(el('div', 'bubble-clock', 'Time ' + lbl.clock));
+      bubble.appendChild(el('div', 'bubble-main', lbl.main));   // first: the time the jump goes to
+      var by = Math.round(shown.pos - pos);
+      if (scrub && Math.abs(by) >= 1) bubble.appendChild(el('div', 'bubble-delta', (by > 0 ? '+' : '−') + fmtTime(Math.abs(by))));
+      if (shown.info) bubble.appendChild(el('div', 'bubble-info' + flagClass(shown.info), shown.info));
+      if (lbl.clock) bubble.appendChild(el('div', 'bubble-clock', lbl.clock));
       marker.classList.remove('hidden');
       bubble.classList.remove('hidden');
-      $('osd-hint').textContent = scrub ? '' : 'Jumping…';
+      bubble.style.left = bubbleLeft(at) + '%';   // once filled and shown: it is kept whole by its width
+      setHints(hint, scrub ? [['OK', 'Jump'], ['lr', 'Adjust'], ['back', 'Cancel']] : 'Jumping…');
     } else {
       marker.classList.add('hidden');
       bubble.classList.add('hidden');
-      $('osd-hint').textContent = liveFocus ? 'OK = go live · ▲ back'
-        : '◀ ▶ seek · OK pause' + optionsHint() + (live ? ' · ▼ LIVE button' : '') + ' · BACK exit';
+      preview.classList.add('hidden');
+      setHints(hint, liveFocus ? [['OK', 'Watch live'], ['left', 'Back']]
+        : [['lr', 'Seek'], ['OK', Player.isPaused() ? 'Play' : 'Pause'], optionsHint(), ['back', 'Exit']]);
     }
+  }
+
+  /**
+   * The seek bar's marks (Settings timelineMarkers, Timing.markers): white ticks where sessions start (lights out,
+   * Q1-Q3), and for 'all' also bands for safety cars, VSCs and red flags (at least 0.4 % wide, so short ones show).
+   * Placed on the picture's clock with the lags the tower uses. Redrawn only when they change. r: the player's range,
+   * or null to clear.
+   */
+  var markersHtml = '';
+  function renderMarkers(r) {
+    var mode = markerMode(), html = '';
+    var m = r && mode !== 'off' && Timing.markers ? Timing.markers() : null, info = m && Player.stream() && Player.stream().info;
+    if (m && info && Player.positionAt) {
+      var span = Math.max(1, r.end - r.start);
+      var at = function (utc, lag) {
+        var p = Player.positionAt(utc / 1000 + lag, info);
+        return p == null ? null : 100 * (p - r.start) / span;
+      };
+      (m.starts || []).forEach(function (s) {
+        var x = at(s.t, CLOCK_LAG);
+        if (x != null && x >= 0 && x <= 100) html += '<div class="osd-mark mark-start" style="left:' + x.toFixed(2) + '%"></div>';
+      });
+      if (mode === 'all') (m.events || []).forEach(function (ev) {
+        var from = at(ev.from, TIMING_LAG), to = ev.to != null ? at(ev.to, TIMING_LAG) : 100;
+        if (from == null || to == null || to < 0 || from > 100) return;
+        from = Math.max(0, from);
+        var w = Math.max(0.4, Math.min(100, to) - from);
+        html += '<div class="osd-mark mark-' + ev.kind + '" style="left:' + from.toFixed(2) + '%;width:' + w.toFixed(2) + '%"></div>';
+      });
+    }
+    if (html === markersHtml) return;
+    markersHtml = html;
+    $('osd-markers').innerHTML = html;
+  }
+
+  /**
+   * Paused with the bar hidden (and nothing over the picture): a quiet pill with the lap or the time, so a still
+   * picture never looks stuck.
+   */
+  var pausedHtml = null;
+  function updatePausedPill() {
+    var on = !!Player.engineName() && Player.isPaused() && !osdShown && !panel && !loadingFeed && !upNext && !dialog && !pending;
+    var pill = $('paused-pill');
+    pill.classList.toggle('hidden', !on);
+    if (!on) return;
+    var r = Player.range(), pos = Player.position(), info = Timing.label(timingState);
+    // The lap or qualifying part (without a flag); else the time into the video, or behind live.
+    var session = info.split(' · ').filter(function (part) { return !/flag|safety|vsc/i.test(part); }).join(' · ');
+    var where = /^(Lap|Q|SQ|FP)/.test(session) ? session : Player.isLive() ? posLabel(pos, r, true).main : fmtTime(pos - r.start);
+    var html = iconSvg('pause') + '<span class="paused-word">Paused</span>' + (where ? '<span class="paused-info">' + esc(where) + '</span>' : '');
+    if (html === pausedHtml) return;
+    pausedHtml = html;
+    pill.innerHTML = html;
+  }
+
+  /**
+   * Where the jump preview stands, in % of the bar: over the chosen moment, but kept whole on the bar (it is
+   * centred on its left), so it never runs off the screen or under the tower beside the bar.
+   */
+  function bubbleLeft(at) {
+    var bar = document.querySelector('.osd-track'), bubble = $('osd-bubble');
+    var w = bar && bar.clientWidth, half = bubble.offsetWidth / 2;
+    if (w > 0 && half > 0 && half * 2 < w) {
+      var lo = 100 * (half + 8) / w;
+      return Math.max(lo, Math.min(100 - lo, at));
+    }
+    return Math.max(10, Math.min(90, at));
+  }
+
+  /** The bubble's lap/flag line coloured by the flag it names. */
+  function flagClass(info) {
+    if (/red flag/i.test(info)) return ' flag-red';
+    if (/safety car|\bvsc\b|\bsc\b/i.test(info)) return ' flag-sc';
+    if (/yellow/i.test(info)) return ' flag-yellow';
+    return '';
   }
 
   var SCRUB_STEPS = [10, 10, 15, 30, 30, 60, 60, 120];
@@ -3303,12 +4062,23 @@
       next = g.origin + g.size * (dir > 0 ? Math.floor(k + 1e-6) : Math.ceil(k - 1e-6)) + dir * step;
     }
     scrub.pos = Math.max(r.start, Math.min(r.end - 1, next));
+    scrub.atEnd = dir > 0 && next >= r.end - 1;
     var wall = Player.wallClock(scrub.pos), target = scrub.pos, s = scrub;
     if (wall) timingAt(wall).then(function (st) {
       if (scrub === s && s.pos === target) { s.info = Timing.label(st, true); updateOsd(); }
     });
     showOsd();
     updateOsd();
+  }
+
+  /**
+   * ▶ can't move on in a live stream: the seek preview already stopped at the end, or (not seeking) the picture is at
+   * live. The next ▶ goes over to the live button beside the bar (▼ reaches it too).
+   */
+  function atBarEnd() {
+    if (!Player.isLive()) return false;
+    if (scrub) return !!scrub.atEnd;
+    return !pending && nearLive(Player.position());
   }
 
   /** Keep the seek preview visible until playback reaches it; delay the spinner to avoid flashes. */
@@ -3456,6 +4226,7 @@
     dismissUpNext();
     timingState = null;
     $('tower').classList.add('hidden');
+    $('paused-pill').classList.add('hidden');
     $('screen-player').classList.remove('tower-on');
     showSubtitle(null);
     mvSoftStop();
@@ -3472,9 +4243,11 @@
   }
 
   function hideOsd() {
+    osdShown = false;
     clearTimeout(osdTimer);
     $('osd').classList.add('hidden');
     $('screen-player').classList.remove('osd-visible');
+    if (screen === 'player') updatePausedPill();
   }
 
   function hidePlaybackFeedback() {
@@ -3566,15 +4339,17 @@
         updateOsd();
         return toast('You\'re watching live.', 2000);
       }
+      if (key === K.RIGHT) liveFocus = true;   // the button is the bar's right end: nothing further
       updateOsd();
       if (key === K.BACK) return hideOsd();
-      if (key === K.UP || key === K.DOWN) return;
+      if (key === K.UP || key === K.DOWN || key === K.LEFT || key === K.RIGHT) return;   // ◀ back on the bar
     }
     if (scrub) {
       if (key === K.ENTER) return scrubCommit();
       if (key === K.BACK) { scrubCancel(); return hideOsd(); }
     }
     if (key === K.LEFT) return scrubMove(-1);
+    if (key === K.RIGHT && atBarEnd()) { scrub = null; liveFocus = true; return updateOsd(); }
     if (key === K.RIGHT) return scrubMove(1);
     if (key === K.RW) return scrubMove(-1, true);
     if (key === K.FF) return scrubMove(1, true);
@@ -3761,8 +4536,8 @@
   /** The ▲ part of the player hint: feeds, options, or nothing when the panel would be empty. */
   function optionsHint() {
     var o = panelOptions();
-    if (o.feeds.length) return ' · ▲ feeds & options';
-    return o.goLive || o.timing || o.audio.length > 1 || o.text.length ? ' · ▲ options' : '';
+    if (o.feeds.length) return ['up', 'Feeds &amp; options'];
+    return o.goLive || o.timing || o.audio.length > 1 || o.text.length ? ['up', 'Options'] : null;
   }
 
   var mvDraft = null;   // the multiview being set up in the open panel: { layout, slots }
@@ -3771,10 +4546,10 @@
   function openPanel(focus) {
     var box = $('panel-list');
     box.innerHTML = '';
-    box.style.transform = '';
+    panelScroll(0);
     $('panel').classList.remove('wide');
     $('panel-title').textContent = 'Watch options';
-    $('panel-hint').textContent = '▲ ▼ choose · OK select · ◀ ▶ change · BACK close';
+    setHints($('panel-hint'), [['ud', 'Choose'], ['OK', 'Select'], ['lr', 'Change'], ['back', 'Close']]);
     var rows = [], focusRow = -1;
     var opts = panelOptions();
 
@@ -3898,8 +4673,9 @@
 
     var feeds = opts.feeds;
     if (feeds.length) box.appendChild(el('div', 'panel-head', 'Feeds'));
-    var current = feeds.length ? rows.length : 0;
+    var current = feeds.length ? rows.length : 0, onboards = false;
     feeds.forEach(function (f, i) {
+      if (!onboards && isOnboard(f) && i > 0) { onboards = true; box.appendChild(el('div', 'panel-head', 'Onboards')); }
       var e = el('div', 'panel-row feed-row' + (i === feedsCtx.index ? ' current' : ''));
       e.appendChild(feedNumber(f));
       var name = el('span', 'panel-label', f.title);
@@ -3914,6 +4690,7 @@
 
     if (!rows.length) { showOsd(); return; } // nothing to choose for this video
 
+    var sizes = { view: 0 };   // the rows' places, read once shown (measureRows)
     var g = new Focus.Grid(rows, {
       onSelect: function (e) {
         if (e._action) return e._action();
@@ -3928,8 +4705,7 @@
         }
       },
       onMove: function (r, c, e) {
-        var top = e.offsetTop, view = $('panel-list').parentNode.clientHeight;
-        box.style.transform = 'translateY(' + (-Math.max(0, top - view / 2)) + 'px)';
+        panelScroll(rowTop(e) - panelView(sizes, rows) / 2);
         // A feed in focus in the combined master: made ready, so OK switches at once.
         if (e._feed != null && e._feed !== feedsCtx.index) comboNeighbours(e._feed, 400);
       }
@@ -3940,6 +4716,7 @@
     $('panel').classList.remove('hidden');
     $('osd').classList.add('hidden');
     $('screen-player').classList.remove('osd-visible');
+    panelView(sizes, rows);
     g.apply();
     armPanel();
   }
@@ -3966,10 +4743,10 @@
   function openMultiview(focus) {
     var box = $('panel-list');
     box.innerHTML = '';
-    box.style.transform = '';
+    panelScroll(0);
     $('panel').classList.add('wide');
     $('panel-title').textContent = 'Multiview';
-    $('panel-hint').textContent = 'Arrows move · OK choose · BACK watch options';
+    setHints($('panel-hint'), [['lr ud', 'Move'], ['OK', 'Choose'], ['back', 'Watch options']]);
     var active = feedsCtx.multiview, rows = [], focusRow = -1, focusCol = 0;
     if (!mvDraft) mvDraft = { layout: active ? active.layout : 'off', slots: active ? active.slots.slice() : null };
     var draft = mvDraft;
@@ -4051,6 +4828,7 @@
       });
     }
 
+    var sizes = { view: 0 };   // the rows' places, read once shown (measureRows)
     var g = new Focus.Grid(rows, {
       onSelect: function (e) {
         if (e._layout) {
@@ -4066,8 +4844,7 @@
         if (e._cycle) return e._cycle(1);
       },
       onMove: function (r, c, e) {
-        var top = (e._anchor || e).offsetTop, view = $('panel-list').parentNode.clientHeight;
-        box.style.transform = 'translateY(' + (-Math.max(0, top - view / 3)) + 'px)';
+        panelScroll(rowTop(e) - panelView(sizes, rows) / 3);
         if (e._prepare) e._prepare();
       }
     });
@@ -4078,6 +4855,7 @@
     $('panel').classList.remove('hidden');
     $('osd').classList.add('hidden');
     $('screen-player').classList.remove('osd-visible');
+    panelView(sizes, rows);
     g.apply();
     armPanel();
   }
@@ -4116,10 +4894,12 @@
   function openMvFeeds(k) {
     var box = $('panel-list'), draft = mvDraft, rows = [], current = 0;
     box.innerHTML = '';
-    box.style.transform = '';
+    panelScroll(0);
     $('panel-title').textContent = 'Feed for this place';
-    $('panel-hint').textContent = '▲ ▼ choose · OK select · BACK multiview';
+    setHints($('panel-hint'), [['ud', 'Choose'], ['OK', 'Select'], ['back', 'Multiview']]);
+    var onboards = false;
     feedsCtx.feeds.forEach(function (f, i) {
+      if (!onboards && isOnboard(f) && i > 0) { onboards = true; box.appendChild(el('div', 'panel-head', 'Onboards')); }
       var e = el('div', 'panel-row feed-row' + (i === draft.slots[k] ? ' current' : ''));
       e.appendChild(feedNumber(f));
       var name = el('span', 'panel-label', f.title);
@@ -4132,6 +4912,7 @@
       box.appendChild(e);
       rows.push([e]);
     });
+    var sizes = { view: 0 };   // the rows' places, read once shown (measureRows)
     var g = new Focus.Grid(rows, {
       onSelect: function (e) {
         var other = draft.slots.indexOf(e._feed);
@@ -4140,15 +4921,29 @@
         openMultiview('slot' + k);
       },
       onMove: function (r, c, e) {
-        var view = $('panel-list').parentNode.clientHeight;
-        box.style.transform = 'translateY(' + (-Math.max(0, e.offsetTop - view / 2)) + 'px)';
+        panelScroll(rowTop(e) - panelView(sizes, rows) / 2);
       }
     });
     g.r = current;
     if (panel) clearTimeout(panel.timer);
     panel = { grid: g, timer: null, page: 'mvfeeds', slot: k };
+    panelView(sizes, rows);
     g.apply();
     armPanel();
+  }
+
+  /** The panel's viewport height, with its rows' places read once (measureRows). */
+  function panelView(sizes, rows) {
+    var wrap = $('panel-list').parentNode;
+    return measureRows(sizes, rows, wrap) || wrap.clientHeight;
+  }
+
+  /** Scrolls the panel's list y px down (none above its top), fading the top edge once scrolled. */
+  function panelScroll(y) {
+    var box = $('panel-list');
+    y = Math.max(0, y);
+    shiftY(box, -y);
+    box.parentNode.classList.toggle('scrolled', y > 0);
   }
 
   function armPanel() {
@@ -4177,6 +4972,15 @@
     if (panel.page === 'multiview' && mvMove(key)) return;
     if ((key === K.LEFT || key === K.RIGHT) && panel.page !== 'main') return panel.grid.handle(key);
     if (key === K.LEFT || key === K.RIGHT) { closePanel(); return playerKey(key); }
+    // ▲ ▼ held in a feed list: two feeds a step after five repeats (single presses always one), within the feeds.
+    if ((key === K.UP || key === K.DOWN) && heldRun > 5 && row && row._feed != null) {
+      var g = panel.grid, to = g.r + (key === K.UP ? -2 : 2);
+      if (to >= 0 && to < g.rows.length && g.rows[to][0]._feed != null) {
+        g.r = to;
+        g.apply();
+        return;
+      }
+    }
     panel.grid.handle(key);
   }
 
@@ -4359,6 +5163,12 @@
     box.appendChild(rows);
   }
 
+  /** The onboard playing on its own (a multiview has several), else null. */
+  function watchedOnboard() {
+    var f = feedsCtx && !feedsCtx.multiview && feedsCtx.feeds[feedsCtx.index];
+    return isOnboard(f) ? f : null;
+  }
+
   function renderTower() {
     var visible = screen === 'player' && Settings.get('timing') && timingState && timingState.standings && timingState.standings.length;
     // In a multiview with room to spare, the timing data goes there instead of over the video.
@@ -4376,14 +5186,16 @@
     var flag = $('tower-flag'), t = st.track;
     flag.className = 'tower-flag ' + ({ '2': 'yellow', '4': 'sc', '5': 'red', '6': 'vsc', '7': 'vsc' }[t] || 'hidden');
     flag.textContent = { '2': 'YELLOW', '4': 'SC', '5': 'RED', '6': 'VSC', '7': 'VSC' }[t] || '';
-    // Redrawn four times a second for the clock; the rows only when they changed.
-    var sig = view + JSON.stringify(st.standings);
+    // Redrawn four times a second for the clock; the rows only when they (or the feed watched) changed.
+    var watched = watchedOnboard();
+    var sig = view + (watched ? watched.num + watched.title : '') + JSON.stringify(st.standings);
     if (sig === towerSig) return;
     towerSig = sig;
     var rows = $('tower-rows');
     rows.innerHTML = '';
     st.standings.forEach(function (d) {
-      var row = el('div', 'tower-row' + (d.out || d.knockedOut ? ' out' : ''));
+      var mine = !!watched && ((watched.num && String(d.num) === watched.num) || (!!d.tla && d.tla === watched.title));
+      var row = el('div', 'tower-row' + (d.out || d.knockedOut ? ' out' : '') + (mine ? ' watching' : ''));
       row.appendChild(el('span', 'tw-pos', d.pos));
       var bar = el('span', 'tw-bar');
       bar.style.background = d.colour;
@@ -4426,6 +5238,7 @@
     // Applying an update: nothing may start (a player opened now would be cut off by the reload).
     if (applyingUpdate) { e.preventDefault(); return; }
     var key = Keys.normalize(e);
+    noteArrow(key, !!e.repeat);
     if (dialog) {
       e.preventDefault();
       if (key === K.BACK) return dialog.close(null);
@@ -4443,11 +5256,13 @@
     if (screen === 'chart') { e.preventDefault(); return chartKey(key); }
     if (key === K.BACK) {
       e.preventDefault();
+      if (backToNav()) return;
       if (!backStack.length) return exitApp();
       return goBack();
     }
     if (key === K.EXIT) return exitApp();
     if (screen === 'list' && grid === versionGrid && versionDigit(key)) { e.preventDefault(); return; }
+    if ((screen === 'browse' || screen === 'list') && inNav() && navKey(key)) { e.preventDefault(); return; }
     if (grid && grid.handle(key)) e.preventDefault();
   }
 
@@ -4493,6 +5308,8 @@
   function boot() {
     syncUpdateSetting();
     useLogo();
+    setHints($('feeds-hint'), [['ud', 'Choose'], ['OK', 'Watch'], ['back', 'Back']]);
+    setHints($('chart-hint'), [['lr', 'Round'], ['ud', 'Drivers / constructors'], ['back', 'Back']]);
     Keys.register();
     document.addEventListener('keydown', onKey);
     document.addEventListener('visibilitychange', applyDownloadedUpdate);

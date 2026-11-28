@@ -7,6 +7,7 @@ var Timing = (function () {
   var ready = false;
   var seq = 0;
   var waiting = {};
+  var marks = null;     // the seek bar's marks from the worker: { starts: [{ t, label }], events: [{ kind, label, from, to }] }
 
   var incidents = {};   // timing incidents sent this session, per category (at most five each)
 
@@ -24,6 +25,7 @@ var Timing = (function () {
   function onMessage(e) {
     var m = e.data;
     if (m.type === 'loaded') ready = true;
+    else if (m.type === 'markers') marks = m.markers || null;
     else if (m.type === 'diag') diagnose(m.category, m.reconnect === 'reconnected' ? 'reconnected' : 'failed', m.since);
     else if (m.type === 'error') { diagnose(m.category || 'unknown', 'not_attempted'); failed(loadedKey); }
     else if (m.type === 'state' && waiting[m.id]) { waiting[m.id](m.state); delete waiting[m.id]; }
@@ -142,6 +144,7 @@ var Timing = (function () {
 
   function stop() {
     ready = false;
+    marks = null;
     loadedKey = null;
     if (worker) worker.postMessage({ cmd: 'stop' });
   }
@@ -165,5 +168,9 @@ var Timing = (function () {
     return parts.join(' · ');
   }
 
-  return { load: load, query: query, stop: stop, label: label, supported: supported, sessionName: sessionName, isReady: function () { return ready; } };
+  /** The loaded session's starts and flag stretches (UTC ms) for the seek bar, or null when no timing is loaded. */
+  function markers() { return ready && marks ? marks : null; }
+
+  return { load: load, query: query, stop: stop, label: label, supported: supported, sessionName: sessionName, markers: markers,
+    isReady: function () { return ready; } };
 })();

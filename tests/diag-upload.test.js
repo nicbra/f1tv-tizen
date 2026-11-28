@@ -15,7 +15,7 @@ const NOW = Date.UTC(2026, 10, 18, 20);
 // The TV's own device ID (Samsung's DUID) and the unit the app derives from it.
 const DUID = 'OTDTZMVKX4HAW';
 const unitOf = (duid) => crypto.createHash('sha256').update('f1tv-tizen unit v1:' + duid).digest('hex').slice(0, 32);
-function load({ store = {}, settings = { diagnostics: 'off' }, answer, launcher, caps, now = NOW, f1, refuse, build = { record: false, server: BASE }, duid = DUID, updates } = {}) {
+function load({ store = {}, settings = { diagnostics: 'off' }, answer, launcher, caps, now = NOW, f1, refuse, build = { record: false, server: BASE }, duid = DUID, updates, startsStatus = 200 } = {}) {
   const sent = [], uses = [], timers = [], win = {};
   const clock = { now };
   const context = vm.createContext({
@@ -33,7 +33,7 @@ function load({ store = {}, settings = { diagnostics: 'off' }, answer, launcher,
       // The anonymous app-use count (POST /starts) goes to a list of its own: `sent` is the diagnostics traffic.
       if (/\/starts$/.test(url)) {
         uses.push({ url, body, headers: init.headers });
-        return Promise.resolve({ status: 200, headers: { get: () => null }, text: async () => '{"status":"counted"}' });
+        return Promise.resolve({ status: startsStatus, headers: { get: () => null }, text: async () => '{"status":"counted"}' });
       }
       sent.push({ method: init.method, url, body, headers: init.headers });
       return Promise.resolve().then(() => {
@@ -503,7 +503,8 @@ test('an app open 15 minutes counts once, anonymously: the version, whether diag
   await t.run(2 * 60000);
   assert.equal(t.uses.length, 1);
   assert.equal(t.uses[0].url, BASE + '/starts');
-  assert.deepEqual(t.uses[0].body, { schema_version: 1, version: '1.4.0', diagnostics: false, install_source: 'unknown' });
+  assert.deepEqual(t.uses[0].body, { schema_version: 1, version: '1.4.0', diagnostics: false, install_source: 'unknown',
+    first_today: true, first_this_month: true });
   assert.equal(t.uses[0].headers.Authorization, undefined, 'no secret');
   assert.deepEqual(t.sent, [], 'and nothing else with diagnostics off');
   await t.run(3 * 3600000);
@@ -511,7 +512,39 @@ test('an app open 15 minutes counts once, anonymously: the version, whether diag
   // Set up by the install script (its marker): said so; anything else stays unknown.
   const scripted = load({ answer: ok, settings: { diagnostics: 'off', diagnosticsAsked: true }, updates: { installedBy: () => 'installer' } });
   await scripted.run(16 * 60000);
-  assert.deepEqual(scripted.uses[0].body, { schema_version: 1, version: '1.4.0', diagnostics: false, install_source: 'installer' });
+  assert.deepEqual(scripted.uses[0].body, { schema_version: 1, version: '1.4.0', diagnostics: false, install_source: 'installer',
+    first_today: true, first_this_month: true });
+});
+
+test('the app-use count says whether it is the TV\'s first of the UTC day and month; the date moves only when the server took it', async () => {
+  const today = new Date(NOW).toISOString().slice(0, 10);
+  const flags = (t) => t.uses.map((u) => [u.body.first_today, u.body.first_this_month]);
+  const asked = { diagnostics: 'off', diagnosticsAsked: true };
+  // Never sent: first of both; the server's 200 stores today (kept outside the diagnostics state).
+  const fresh = load({ answer: ok, settings: asked });
+  await fresh.run(16 * 60000);
+  assert.deepEqual(flags(fresh), [[true, true]]);
+  assert.equal(JSON.parse(fresh.store['f1tv.lastStart']), today);
+  // Already counted today: neither.
+  const again = load({ answer: ok, settings: asked, store: { 'f1tv.lastStart': JSON.stringify(today) } });
+  await again.run(16 * 60000);
+  assert.deepEqual(flags(again), [[false, false]]);
+  // Counted earlier this month (or in an earlier month).
+  const month = load({ answer: ok, settings: asked, store: { 'f1tv.lastStart': JSON.stringify(today.slice(0, 8) + '01') } });   // NOW: the 18th
+  await month.run(16 * 60000);
+  assert.deepEqual(flags(month), [[true, false]]);
+  const lastYear = load({ answer: ok, settings: asked, store: { 'f1tv.lastStart': JSON.stringify((+today.slice(0, 4) - 1) + today.slice(4)) } });
+  await lastYear.run(16 * 60000);
+  assert.deepEqual(flags(lastYear), [[true, true]], 'same month and day a year ago is a new month');
+  // A failed send keeps the old date: the next start is flagged again.
+  const failed = load({ answer: ok, settings: asked, startsStatus: 503, store: { 'f1tv.lastStart': JSON.stringify('2020-01-01') } });
+  await failed.run(16 * 60000);
+  assert.deepEqual(flags(failed), [[true, true]]);
+  assert.equal(JSON.parse(failed.store['f1tv.lastStart']), '2020-01-01');
+  // Garbage in storage counts as never sent.
+  const junk = load({ answer: ok, settings: asked, store: { 'f1tv.lastStart': '"yesterday"' } });
+  await junk.run(16 * 60000);
+  assert.deepEqual(flags(junk), [[true, true]]);
 });
 
 test('the app-use count waits for the answer to the diagnostics question, says when it is yes, and skips personal builds', async () => {

@@ -28,6 +28,7 @@ test('settings start from the defaults', () => {
   assert.equal(Settings.get('subtitles'), '');
   assert.equal(Settings.get('spoilerFree'), false);
   assert.equal(Settings.get('updates'), 'automatic');
+  assert.equal(Settings.get('timelineMarkers'), 'all');
 });
 
 test('settings are saved and read back, including false and empty values', () => {

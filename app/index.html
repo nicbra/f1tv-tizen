@@ -36,24 +36,29 @@
 
   <!-- Browse -->
   <section id="screen-browse" class="screen hidden">
-    <header class="topbar">
-      <div class="brand">F1<span>TV</span></div>
-      <nav id="topnav" class="topnav"></nav>
-      <div id="clock" class="clock"></div>
-    </header>
+    <!-- The focused tile's showcase under the top bar: its words on the left, its artwork framed on the right -->
+    <div id="browse-hero" class="browse-hero hidden">
+      <div class="browse-hero-info">
+        <div id="browse-hero-meta" class="browse-hero-meta"></div>
+        <h1 id="browse-hero-title" class="browse-hero-title"></h1>
+        <p id="browse-hero-sub" class="browse-hero-sub muted"></p>
+        <p id="browse-hero-desc" class="browse-hero-desc hidden"></p>
+      </div>
+      <div class="browse-hero-frame"><div id="browse-hero-art" class="browse-hero-art"></div></div>
+    </div>
     <h2 id="page-title" class="page-title"></h2>
     <div id="rails" class="rails"></div>
   </section>
 
-  <!-- Vertical lists: season calendar, weekend schedule, account -->
+  <!-- Vertical lists: season calendar, weekend schedule, standings, account; a card beside them (list-side) -->
   <section id="screen-list" class="screen hidden">
-    <div id="list-hero" class="list-hero"></div>
     <div class="list-head">
       <div class="brand">F1<span>TV</span></div>
       <h1 id="list-title"></h1>
       <p id="list-sub" class="muted"></p>
     </div>
     <div id="list-body" class="list-body"><div id="list-inner" class="list-inner"></div></div>
+    <div id="list-side" class="list-side hidden"></div>
   </section>
 
   <!-- Championship battle: cumulative points per round -->
@@ -66,16 +71,18 @@
     <div id="chart-legend" class="chart-legend"></div>
     <div id="chart-plot" class="chart-plot"></div>
     <div id="chart-readout" class="chart-readout"></div>
-    <div class="chart-hint muted small">◀ ▶ round · ▲ ▼ drivers / constructors · BACK back</div>
+    <div id="chart-hint" class="chart-hint muted small"></div>
   </section>
 
   <!-- Feed picker for a session (main feed, F1 Live, onboards, ...) -->
   <section id="screen-feeds" class="screen hidden">
-    <div class="feeds-hero" id="feeds-hero"></div>
+    <div class="feeds-frame"><div class="feeds-hero" id="feeds-hero"></div></div>
     <div class="feeds-info">
+      <div class="brand">F1<span>TV</span></div>
       <h1 id="feeds-title"></h1>
       <p id="feeds-sub" class="muted"></p>
-      <div class="feeds-wrap"><div id="feeds-list" class="feeds-list"></div></div>
+      <div id="feeds-wrap" class="feeds-wrap"><div id="feeds-list" class="feeds-list"></div></div>
+      <div id="feeds-hint" class="feeds-hint hidden"></div>
     </div>
   </section>
 
@@ -103,18 +110,25 @@
         <div id="osd-feed" class="osd-feed"></div>
       </div>
       <div class="osd-bottom">
-        <div class="osd-track">
-          <div id="osd-bubble" class="osd-bubble hidden"></div>
-          <div class="osd-bar">
-            <div id="osd-buffer" class="osd-buffer"></div>
-            <div id="osd-progress" class="osd-progress"></div>
+        <div class="osd-row">
+          <div class="osd-main">
+            <div class="osd-track">
+              <div id="osd-bubble" class="osd-bubble hidden"></div>
+              <div class="osd-bar">
+                <div id="osd-buffer" class="osd-buffer"></div>
+                <div id="osd-progress" class="osd-progress"></div>
+                <div id="osd-markers" class="osd-markers"></div>
+                <div id="osd-preview" class="osd-preview hidden"></div>
+              </div>
+              <div id="osd-thumb" class="osd-thumb"></div>
+              <div id="osd-marker" class="osd-marker hidden"></div>
+            </div>
+            <div class="osd-times">
+              <span id="osd-pos"></span>
+              <span id="osd-dur"></span>
+            </div>
           </div>
-          <div id="osd-marker" class="osd-marker hidden"></div>
-        </div>
-        <div class="osd-times">
-          <span id="osd-pos"></span>
-          <span id="osd-live" class="live-badge hidden">LIVE</span>
-          <span id="osd-dur"></span>
+          <span id="osd-live" class="live-badge hidden">Live</span>
         </div>
         <div id="osd-hint" class="osd-hint muted small"></div>
       </div>
@@ -124,6 +138,7 @@
       <div id="tower-rows"></div>
     </div>
     <div id="subtitle" class="subtitle hidden"></div>
+    <div id="paused-pill" class="paused-pill hidden"></div>
     <div id="upnext" class="upnext hidden">
       <div id="upnext-label" class="upnext-label">Next</div>
       <div id="upnext-title" class="upnext-title"></div>
@@ -132,10 +147,17 @@
     <div id="panel" class="panel hidden">
       <div id="panel-title" class="panel-title">Watch options</div>
       <div class="panel-wrap"><div id="panel-list" class="panel-list"></div></div>
-      <div id="panel-hint" class="panel-hint muted small">▲ ▼ choose · OK select · ◀ ▶ change · BACK close</div>
+      <div id="panel-hint" class="panel-hint muted small"></div>
     </div>
     <div id="spinner" class="spinner hidden"><div class="tyre-text"></div></div>
   </section>
+
+  <!-- The top bar of the menu's pages (Home, Schedule, Standings, Archive, ..., the account), above every screen that has it -->
+  <header id="topbar" class="topbar hidden">
+    <div class="brand">F1<span>TV</span></div>
+    <nav id="topnav" class="topnav"></nav>
+    <div id="clock" class="clock"></div>
+  </header>
 
   <!-- Small choice dialog (e.g. live / from the start) -->
   <div id="dialog" class="dialog hidden">

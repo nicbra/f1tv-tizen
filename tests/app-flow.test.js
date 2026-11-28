@@ -1240,6 +1240,8 @@ test('Schedule focuses the next weekend, and BACK walks back through the lists t
   assert.equal(app.$('list-title').textContent, 'Schedule');
   assert.match(app.focused(), /^Round 20Mexico/);
   await app.press('BACK');
+  assert.equal(app.focused(), 'Schedule', 'BACK in the list goes up to the top bar');
+  await app.press('BACK');
   assert.equal(app.screen(), 'browse');
   assert.equal(app.exits.length, 0);
 });
@@ -1269,7 +1271,40 @@ test('Standings opens a driver, and BACK returns to the same row', async () => {
   await app.press('BACK');
   assert.match(app.focused(), /Oscar Piastri/);
   await app.press('BACK');
+  assert.equal(app.focused(), 'Standings');
+  await app.press('BACK');
   assert.equal(app.screen(), 'browse');
+});
+
+test('Standings switches between drivers and constructors with LEFT/RIGHT, and BACK keeps the chosen list', async () => {
+  const app = await boot();
+  await app.press('UP');
+  await app.pick(/^Standings$/, ['RIGHT']);
+  const rows = () => app.$('list-inner').querySelectorAll('.list-row').map((e) => e.textContent).join(' | ');
+  assert.match(rows(), /Oscar Piastri/);
+  assert.doesNotMatch(rows(), /P1McLaren/, 'constructors listed under the drivers');
+  assert.match(app.focused(), /^Championship battle/);
+  await app.press('DOWN');                          // the switch
+  assert.equal(app.focused(), 'Drivers');
+  await app.press('RIGHT');
+  assert.equal(app.focused(), 'Constructors', 'the focus stays on the switch');
+  assert.match(rows(), /P1McLaren/);
+  assert.doesNotMatch(rows(), /Oscar Piastri/);
+  await app.press('RIGHT');                         // nothing further right
+  assert.equal(app.focused(), 'Constructors');
+  await app.press('DOWN', 'ENTER');                 // McLaren
+  await app.advance(100);
+  assert.equal(app.$('list-title').textContent, 'McLaren');
+  await app.press('BACK');
+  assert.equal(app.$('list-title').textContent, 'Standings');
+  assert.match(app.focused(), /^P1McLaren/, 'BACK went to another list: ' + app.focused());
+  await app.press('UP', 'UP');                      // the switch, the graph: it opens on the constructors
+  await app.press('ENTER');
+  assert.equal(app.screen(), 'chart');
+  await app.press('BACK');
+  await app.press('DOWN', 'LEFT');                  // back to the drivers
+  assert.equal(app.focused(), 'Drivers');
+  assert.match(rows(), /Oscar Piastri/);
 });
 
 test('the championship chart before the first race says so, and its keys do nothing', async () => {
@@ -1313,6 +1348,51 @@ test('browsing commentary languages applies only the one chosen: on OK, or once 
   await app.press('RIGHT');
   await app.press('BACK');
   assert.deepEqual(app.player.chosen, [['audio', 'fra'], ['audio', 'fx']]);
+});
+
+test('holding DOWN in watch options steps two feeds a repeat after five repeats; single presses step one', async () => {
+  const app = await boot();
+  const onboards = Array.from({ length: 14 }, (_, k) => ({ title: 'D' + (k + 10), identifier: 'OBC', type: 'obc', channelId: 2000 + k,
+    racingNumber: k + 10, driverFirstName: 'Driver', driverLastName: String(k + 10), playbackUrl: 'CONTENT/PLAY?channelId=' + (2000 + k) + '&contentId=101' }));
+  app.net.video = (id) => Promise.resolve({ metadata: Object.assign(JSON.parse(JSON.stringify(VIDEOS[id])), { additionalStreams: feeds.concat(onboards) }) });
+  await play(app, 'Race');
+  await app.press('UP');
+  assert.match(app.focused(), /^INTERNATIONAL/);
+  const order = app.$('panel-list').children.filter((e) => /feed-row|panel-row/.test(e.className)).map((e) => e.textContent);
+  const at = () => order.indexOf(app.focused());
+  const hold = async (name, repeat) => {
+    app.context.document.listeners.keydown.forEach((fn) => fn({ keyCode: app.context.Keys.codes[name], repeat, preventDefault() {} }));
+    await app.advance(40);
+  };
+  let was = at();
+  await app.press('DOWN');                            // single presses, apart
+  await app.advance(200);
+  await app.press('DOWN');
+  assert.equal(at(), was + 2);
+  assert.ok(!app.context.document.body.classList.contains('fast-scroll'), 'presses 250 ms apart are not a hold');
+  await app.press('DOWN');                            // quick presses (under 140 ms) are
+  assert.ok(app.context.document.body.classList.contains('fast-scroll'));
+  assert.equal(at(), was + 3, 'quick presses still step one row');
+  await app.advance(200);
+  was = at();
+  await hold('DOWN', false);
+  for (let i = 0; i < 5; i++) await hold('DOWN', true);   // the first five repeats: one row each
+  assert.equal(at(), was + 6);
+  assert.ok(app.context.document.body.classList.contains('fast-scroll'), 'the lists follow a held key at once');
+  await hold('DOWN', true);                           // then two
+  assert.equal(at(), was + 8);
+  await hold('DOWN', true);
+  assert.equal(at(), was + 10);
+  // Never past the last feed: one row when two would leave the list.
+  for (let i = 0; i < 10; i++) await hold('DOWN', true);
+  assert.match(app.focused(), /^\d*D23/);
+  await app.advance(200);
+  assert.ok(!app.context.document.body.classList.contains('fast-scroll'), 'gone once the key is let go');
+  // A new press in the other direction starts again at one row.
+  was = at();
+  await hold('UP', false);
+  await hold('UP', true);
+  assert.equal(at(), was - 2);
 });
 
 test('watch options change commentary and subtitles, and pick a feed', async () => {
@@ -2963,7 +3043,7 @@ test('turning the timing overlay off in the account settings keeps the tower hid
   await app.pick(/^Nicholas$/, ['RIGHT']);
   await app.pick(/^Live timing overlay/, ['DOWN']);
   assert.match(app.focused(), /Off$/);
-  await app.press('BACK');
+  await app.press('BACK', 'BACK');   // the top bar, then Home
   app.timing.state = raceTiming;
   await play(app, 'Race');
   app.timing.loaded();
@@ -3637,11 +3717,41 @@ test('the LIVE button goes back to live from behind it', async () => {
   await playLive(app);
   app.player.pos = 3000;      // 26:40 behind live
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'GO LIVE ▶▶');
+  assert.equal(app.$('osd-live').textContent, 'Watch live');
   assert.match(app.$('osd-dur').textContent, /26:40 behind live/);
   await app.press('DOWN', 'ENTER');
   await app.advance(300);
   assert.equal(app.player.loads.length, 2);
+  assert.equal(app.player.loads.at(-1).start, null);   // at live
+});
+
+test('RIGHT at the end of a live bar goes over to the live button; LEFT comes back without seeking', async () => {
+  const app = await boot();
+  await playLive(app);
+  app.player.pos = 4596;                      // at live
+  await app.advance(600);
+  const loads = app.player.loads.length, seeks = app.player.seeks ? app.player.seeks.length : 0;
+  await app.press('RIGHT');
+  assert.ok(app.$('osd-live').classList.contains('focused'), 'RIGHT at live did not reach the button');
+  assert.doesNotMatch(app.$('osd-hint').textContent, /LIVE button/);
+  await app.press('RIGHT');                   // nothing further right
+  assert.ok(app.$('osd-live').classList.contains('focused'));
+  await app.press('LEFT');
+  assert.ok(!app.$('osd-live').classList.contains('focused'));
+  assert.ok(app.$('osd-bubble').classList.contains('hidden'), 'LEFT from the button started a seek');
+  assert.equal(app.player.loads.length, loads);
+  assert.equal(app.player.seeks ? app.player.seeks.length : 0, seeks);
+  // Behind live, RIGHT seeks forward until the preview stops at the end; the next RIGHT reaches the button.
+  app.player.pos = 4500;
+  await app.advance(600);
+  await app.press('RIGHT');
+  assert.ok(!app.$('osd-live').classList.contains('focused'), 'behind live RIGHT seeks first');
+  assert.ok(!app.$('osd-bubble').classList.contains('hidden'));
+  for (let i = 0; i < 12 && !app.$('osd-live').classList.contains('focused'); i++) await app.press('RIGHT');
+  assert.ok(app.$('osd-live').classList.contains('focused'), 'the preview at the end did not hand over to the button');
+  assert.ok(app.$('osd-bubble').classList.contains('hidden'), 'the seek preview stayed');
+  await app.press('ENTER');
+  await app.advance(300);
   assert.equal(app.player.loads.at(-1).start, null);   // at live
 });
 
@@ -3656,14 +3766,14 @@ test('a live stream whose own live point lies further back (player_tm multiview,
   app.player.progress = false;
   app.player.pos = 4583;
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'LIVE');
+  assert.equal(app.$('osd-live').textContent, 'Live');
   await app.press('UP');
   assert.ok(!/^Go to live/.test(app.$('panel-list').children[0].textContent), 'no Go to live at its live point');
   await app.press('BACK');
   // Really behind it still offers the way back.
   app.player.pos = 3000;
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'GO LIVE ▶▶');
+  assert.equal(app.$('osd-live').textContent, 'Watch live');
 });
 
 test('a live start paused (or stalled) before its live point is learned teaches nothing: far behind stays behind', async () => {
@@ -3677,7 +3787,7 @@ test('a live start paused (or stalled) before its live point is learned teaches 
   await app.advance(120000);
   app.player.pos = 4583 - 120;
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'GO LIVE ▶▶');
+  assert.equal(app.$('osd-live').textContent, 'Watch live');
 });
 
 test('a live start playing two minutes behind its range\'s end is not taken for its live point', async () => {
@@ -3689,7 +3799,7 @@ test('a live start playing two minutes behind its range\'s end is not taken for 
   await app.advance(10000);
   app.player.progress = false;
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'GO LIVE ▶▶');
+  assert.equal(app.$('osd-live').textContent, 'Watch live');
 });
 
 test('a switch made at LIVE into a stream whose live point lies further back counts as LIVE there too', async () => {
@@ -3697,7 +3807,7 @@ test('a switch made at LIVE into a stream whose live point lies further back cou
   await playLive(app);
   app.player.pos = 4596;                       // at LIVE on the first feed
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'LIVE');
+  assert.equal(app.$('osd-live').textContent, 'Live');
   await app.press('UP');
   await app.moveTo(/^F1 LIVE/, ['DOWN']);
   await app.press('ENTER');                    // a switch at LIVE
@@ -3709,7 +3819,7 @@ test('a switch made at LIVE into a stream whose live point lies further back cou
   await app.advance(10000);
   app.player.progress = false;
   await app.advance(600);
-  assert.equal(app.$('osd-live').textContent, 'LIVE');
+  assert.equal(app.$('osd-live').textContent, 'Live');
 });
 
 test('watch options offer Go to live while behind it', async () => {
@@ -3951,6 +4061,8 @@ test('BACK from Standings opened from the Archive tab returns to Archive', async
   await app.pick(/^Standings$/, ['LEFT', 'RIGHT']);
   assert.equal(app.screen(), 'list');
   await app.press('BACK');
+  assert.equal(app.focused(), 'Standings');
+  await app.press('BACK');
   assert.equal(app.screen(), 'browse');
   assert.match(app.$('rails').textContent, /2025 Season/, 'back on: ' + app.$('rails').textContent.slice(0, 60));
 });
@@ -3964,6 +4076,22 @@ test('a meeting without dates comes last in Schedule, with no badge', async () =
   await app.pick(/^Schedule$/, ['RIGHT']);
   const text = app.$('list-inner').textContent;
   assert.doesNotMatch(text, /Brazil.*Replays/, text);
+});
+
+test('Schedule shows each country\'s flag in its row, on the card and in the weekend page\'s title', async () => {
+  const withKey = (item, key) => { item.metadata.emfAttributes.MeetingCountryKey = key; return item; };
+  const app = await boot({ pages: { '/season': [rail('Season', [
+    withKey(meetingItem2('1297', 'United States Grand Prix', 'United States', '/PAGE/1297', '2026-10-23T00:00:00Z', '2026-10-25T23:59:59Z', '19'), '22'),
+    meetingItem2('1300', 'Mexico City Grand Prix', 'Mexico', '/PAGE/1300', '2026-10-30T00:00:00Z', '2026-11-01T23:59:59Z', '20')])] } });
+  await app.press('UP');
+  await app.pick(/^Schedule$/, ['RIGHT']);
+  const flags = (root) => root.querySelectorAll('.flag').map((e) => e.src);
+  assert.deepEqual(flags(app.$('list-inner')), ['https://ott-img.formula1.com/countries/22.png'], 'only the meeting with a country key');
+  await app.pick(/United States/, ['UP']);
+  assert.deepEqual(flags(app.$('list-side')), ['https://ott-img.formula1.com/countries/22.png']);
+  await app.press('ENTER');
+  await app.advance(100);
+  assert.deepEqual(flags(app.$('list-title')), ['https://ott-img.formula1.com/countries/22.png']);
 });
 
 test('a meeting with only an end date does not take the focus as this weekend', async () => {
@@ -3990,6 +4118,30 @@ test('spoiler-free: a replay opened from a weekend list shows its artwork blurre
   assert.doesNotMatch(hero.style.backgroundImage || '', /w=1920/, 'full size artwork: ' + hero.style.backgroundImage);
 });
 
+test('a weekend\'s card shows the highlighted broadcast\'s picture (blurred in spoiler-free mode), the weekend\'s for the rest', async () => {
+  for (const spoilerFree of [false, true]) {
+    const app = await boot({ settings: { spoilerFree }, pages: { '/PAGE/1297': weekendPage([
+      replay(104, 'Qualifying', 'FOM_SESSION_11395', Date.parse('2026-10-24T21:00:00Z') / 1000),
+      replay(105, 'Race', 'FOM_SESSION_11396', Date.parse('2026-10-25T19:00:00Z') / 1000)]) } });
+    await app.press('UP');
+    await app.pick(/^Schedule$/, ['RIGHT']);
+    await app.pick(/^Round 19United States/, ['UP']);   // opens the weekend
+    await app.advance(100);
+    const img = () => app.$('list-side').querySelectorAll('.side-img')[0];
+    await app.moveTo(/^\d\d:\d\dQualifying/, ['UP']);
+    await app.advance(200);
+    assert.match(img().style.backgroundImage, /art-104/);
+    assert.equal(/spoiler/.test(img().className), spoilerFree);
+    await app.moveTo(/^\d\d:\d\dRace/, ['DOWN']);
+    await app.advance(200);
+    assert.match(img().style.backgroundImage, /art-105/);
+    await app.moveTo(/^All videos/, ['DOWN']);
+    await app.advance(200);
+    assert.doesNotMatch(img().style.backgroundImage, /art-10/, 'the weekend\'s own picture for the rest');
+    assert.ok(!/spoiler/.test(img().className));
+  }
+});
+
 test('spoiler-free: the next part that Up next opens shows its artwork blurred', async () => {
   const app = await boot({ settings: { spoilerFree: true }, pages: { '/PAGE/1252': weekendPage([
     replay(104, 'Pre-Race Show', 'FOM_SESSION_9839001', RACE_START - 3600), replay(101, 'Race', 'FOM_SESSION_9839', RACE_START - 300)]) } });
@@ -4009,6 +4161,8 @@ test('Standings > team > driver: BACK returns to the driver that was opened', as
     { pos: 2, code: 'PIA', first: 'Oscar', last: 'Piastri', team: 'McLaren', teamId: 'mclaren', points: 300, wins: 5, id: 'piastri', number: '81' }] });
   await app.press('UP');
   await app.pick(/^Standings$/, ['RIGHT']);
+  await app.pick(/^Drivers$/, ['DOWN']);
+  await app.press('RIGHT');                         // Constructors
   await app.pick(/^P1McLaren/, ['DOWN']);           // the team
   await app.advance(100);
   assert.equal(app.$('list-title').textContent, 'McLaren');
@@ -4027,7 +4181,36 @@ test('BACK on the Archive tab goes to Home, and BACK on Home exits', async () =>
   await app.press('UP');
   await app.pick(/^Archive$/, ['RIGHT']);
   await app.press('BACK');
+  assert.equal(app.focused(), 'Archive', 'BACK in the page goes up to the top bar');
+  await app.press('BACK');
   assert.equal(app.exits.length, 0, 'BACK on Archive exited the app');
+  assert.match(app.$('rails').textContent, /Latest/);
+  await app.press('DOWN', 'BACK');
+  assert.equal(app.focused(), 'Home');
+  assert.equal(app.exits.length, 0, 'BACK in Home\'s rails exited the app');
+  await app.press('BACK');
+  assert.equal(app.exits.length, 1, 'BACK on Home\'s top bar exits');
+});
+
+test('BACK from the content of Home, Schedule, Standings and Archive puts the focus on their tab in the top bar', async () => {
+  const app = await boot();
+  assert.match(app.focused(), /^Race/);
+  await app.press('RIGHT', 'BACK');
+  assert.equal(app.focused(), 'Home');
+  assert.equal(app.screen(), 'browse');
+  for (const tab of ['Schedule', 'Standings', 'Archive']) {
+    await app.pick(new RegExp('^' + tab + '$'), ['RIGHT']);
+    assert.ok(!app.$('topnav').children.some((e) => e.classList.contains('focused')), tab + ': the focus is in the page');
+    const title = app.screen() === 'list' ? app.$('list-title').textContent : app.$('rails').textContent;
+    await app.press('BACK');
+    assert.equal(app.focused(), tab, tab + ': BACK goes up to the top bar');
+    assert.equal(app.screen() === 'list' ? app.$('list-title').textContent : app.$('rails').textContent, title, tab + ': the page stays');
+    await app.advance(500);
+    assert.equal(app.focused(), tab, tab + ': nothing opens by itself afterwards');
+  }
+  await app.press('BACK');   // from Archive's top bar: Home
+  assert.match(app.$('rails').textContent, /Latest/);
+  assert.equal(app.exits.length, 0);
 });
 
 test('a session refused during a feed switch stops the video before asking to sign in', async () => {
@@ -4246,6 +4429,8 @@ test('About opens the version submenu with all releases, install instructions an
     assert.equal(app.$('list-title').textContent, 'Nicholas');
     assert.equal(app.focused(), 'Version 1.0.0Update is available to v1.10.0');
     assert.equal(app.requests.filter((url) => /api\.github\.com/.test(url)).length, 1, 'navigation uses cached releases');
+    await app.press('BACK');
+    assert.equal(app.focused(), 'Nicholas');
     await app.press('BACK');
     assert.equal(app.screen(), 'browse');
   }
@@ -4659,7 +4844,7 @@ test('at live, a 10 s jump back is a real rewind, not "already live"', async () 
   await playLive(app, 'avplay');
   app.player.pos = 4596;                    // live: ~4 s behind the edge (the wall clock minus the 25 s delay)
   await app.advance(600);
-  assert.match(app.$('osd-live').textContent, /^LIVE$/);
+  assert.match(app.$('osd-live').textContent, /^Live$/);
   await app.press('LEFT', 'ENTER');         // 10 s back
   await app.advance(500);
   assert.equal(app.player.loads.length, 2, 'the jump back was dropped as "already live"; toast: ' + app.toast());
@@ -4714,7 +4899,7 @@ test('after a 50 s rewind the bar says behind live and the LIVE button goes back
   await app.advance(500);
   pos = edgeNow() - 4;                       // ~29 s behind real time
   await app.advance(1000);
-  assert.equal(app.$('osd-live').textContent, 'LIVE');
+  assert.equal(app.$('osd-live').textContent, 'Live');
   for (let i = 0; i < 5; i++) { await app.press('LEFT'); await app.advance(700); }   // 5 x 10 s back
   await app.press('ENTER');
   await app.advance(2000);
@@ -5136,7 +5321,7 @@ test('a download completing during playback remains silent and applies when the 
   const app = await boot({ launcher: updateLauncher(() => restarts++), launcherResult: { releases: [{ version: '1.0.0' }] } });
   const pending = deferred(); app.context.Updates.check = () => pending.promise;
   await app.press('UP'); await app.pick(/^Nicholas$/, ['RIGHT']); await app.pick(/^Version /, ['DOWN']);
-  await app.press('ENTER', 'BACK', 'BACK'); await play(app, 'Race');
+  await app.press('ENTER', 'BACK', 'BACK', 'BACK'); await play(app, 'Race');
   pending.resolve({ current: '1.0.0', downloaded: '1.1.0', downloadedAt: NOW });
   await app.advance(500);
   assert.equal(app.screen(), 'player'); assert.ok(app.$('dialog').classList.contains('hidden')); assert.equal(restarts, 0);
@@ -5640,4 +5825,247 @@ test('a clear 4K HDR multiview playing 5.1 on Shaka doesn\'t count as AVPlay\'s 
   app.player.progress = true;
   await app.advance(3000);
   assert.equal(app.context.Caps.report().paths['avplay:ac3'].streak, 1, 'still one failure on AVPlay');
+});
+
+// ---------- the top bar, seek bar markers, the paused pill (NRK-style pass) ----------
+
+test('gliding along the top bar opens each tab once the presses stop, with the focus kept in the bar', async () => {
+  const app = await boot();
+  await app.press('UP');
+  assert.equal(app.focused(), 'Home');
+  await app.press('RIGHT');                          // Schedule, highlighted
+  assert.equal(app.screen(), 'browse', 'switched before the presses stopped');
+  await app.advance(150);                            // 200 ms after the press
+  assert.equal(app.screen(), 'browse', 'switched before 220 ms');
+  await app.advance(50);
+  assert.equal(app.screen(), 'list');
+  assert.equal(app.$('list-title').textContent, 'Schedule');
+  assert.equal(app.focused(), 'Schedule');
+  assert.ok(!app.$('topbar').classList.contains('hidden'), 'no top bar on Schedule');
+  // Quick presses skip the tabs between: Standings is never loaded on the way to Archive.
+  let standings = 0;
+  const loadStandings = app.net.standings;
+  app.net.standings = () => { standings++; return loadStandings(); };
+  await app.press('RIGHT', 'RIGHT');
+  await app.advance(250);
+  assert.equal(standings, 0);
+  assert.equal(app.screen(), 'browse');
+  assert.match(app.$('rails').textContent, /2025 Season/);
+  assert.equal(app.focused(), 'Archive');
+  await app.press('DOWN');
+  assert.match(app.focused(), /^2025 Season/);
+  await app.press('BACK');
+  assert.equal(app.focused(), 'Archive');
+  await app.press('BACK');
+  assert.equal(app.screen(), 'browse');
+  assert.match(app.$('rails').textContent, /Latest/);
+  assert.equal(app.exits.length, 0);
+});
+
+test('a tab that finishes loading after the viewer glided past it never pulls the focus back', async () => {
+  const app = await boot();
+  const held = {}, page = app.net.page;
+  app.net.page = (uri) => {
+    if (uri !== '/season' && uri !== '/archive') return page(uri);
+    const d = deferred();
+    held[uri] = () => page(uri).then(d.resolve, d.reject);
+    return d.promise;
+  };
+  const bar = () => app.$('topnav').children.map((e) => e.textContent);
+  const at = () => bar().indexOf(app.focused());
+  await app.press('UP');
+  const seen = [at()];
+  await app.press('RIGHT');
+  await app.advance(250);                            // Schedule opens, its calendar still loading
+  assert.equal(app.screen(), 'list');
+  assert.ok(held['/season'], 'the calendar was asked for');
+  await app.press('RIGHT');                          // Standings highlighted, not open yet
+  seen.push(at());
+  held['/season']();                                 // Schedule's calendar arrives now
+  await app.advance(10);
+  assert.equal(app.focused(), 'Standings', 'the calendar pulled the focus back');
+  assert.equal(app.$('list-title').textContent, 'Schedule');
+  seen.push(at());
+  await app.press('RIGHT');                          // Archive
+  await app.advance(250);
+  assert.equal(app.screen(), 'browse');
+  assert.equal(app.focused(), 'Archive');
+  await app.press('RIGHT');                          // the account, while Archive's page loads
+  seen.push(at());
+  held['/archive']();
+  await app.advance(10);
+  assert.match(app.$('rails').textContent, /2025 Season/);
+  assert.equal(app.focused(), 'Nicholas', 'Archive\'s page pulled the focus back');
+  seen.push(at());
+  await app.advance(250);
+  assert.equal(app.$('list-title').textContent, 'Nicholas');
+  assert.equal(app.focused(), 'Nicholas');
+  seen.push(at());
+  for (let i = 1; i < seen.length; i++) assert.ok(seen[i] >= seen[i - 1], 'the focus went back: ' + seen.join(' '));
+  await app.press('DOWN');
+  assert.ok(!app.$('topnav').children.some((e) => e.classList.contains('focused')), 'DOWN goes into the account list');
+});
+
+test('a tab highlighted while the last one loads still opens when that one arrives first', async () => {
+  const app = await boot();
+  let release, page = app.net.page;
+  app.net.page = (uri) => {
+    if (uri !== '/season') return page(uri);
+    const d = deferred();
+    release = () => page(uri).then(d.resolve, d.reject);
+    return d.promise;
+  };
+  await app.press('UP');
+  await app.press('RIGHT');
+  await app.advance(250);                            // Schedule opens, its calendar still loading
+  await app.press('RIGHT');                          // Standings highlighted
+  await app.advance(100);
+  release();                                         // the calendar arrives before Standings opens
+  await app.advance(10);
+  assert.equal(app.$('list-title').textContent, 'Schedule');
+  await app.advance(250);
+  assert.equal(app.$('list-title').textContent, 'Standings', 'the calendar cancelled the switch to Standings');
+  assert.equal(app.focused(), 'Standings');
+});
+
+test('Home\'s showcase shows F1\'s description and length, but no description that repeats the title or could spoil', async () => {
+  const pages = { '/home': [rail('Latest', [
+    tileItem(101, 'Race', 'REPLAY', { longDescription: 'Verstappen wins the title in Abu Dhabi', uiDuration: '02:05:00' }),
+    tileItem(103, 'Practice 2', 'REPLAY', { longDescription: 'Practice 2', shortDescription: ' practice 2 ' }),
+    tileItem(106, 'Practice 1', 'LIVE', { longDescription: 'First practice in Mexico City' })])] };
+  for (const spoilerFree of [false, true]) {
+    const app = await boot({ pages, settings: { spoilerFree } });
+    const desc = () => (app.$('browse-hero-desc').classList.contains('hidden') ? '' : app.$('browse-hero-desc').textContent);
+    assert.match(app.focused(), /^Race/);
+    assert.equal(app.$('browse-hero-sub').textContent, 'Abu Dhabi Grand Prix · REPLAY · 02:05:00');
+    assert.equal(desc(), spoilerFree ? '' : 'Verstappen wins the title in Abu Dhabi', 'spoiler-free mode hides a replay\'s words');
+    await app.press('RIGHT');
+    assert.equal(desc(), '', 'a description that only repeats the title');
+    await app.press('RIGHT');
+    assert.equal(desc(), 'First practice in Mexico City', 'live is safe');
+  }
+});
+
+test('DOWN from a tab reached by gliding goes to the row the list would focus; the weekend below has no top bar', async () => {
+  const app = await boot();
+  await app.press('UP', 'RIGHT');
+  await app.advance(200);
+  assert.equal(app.focused(), 'Schedule');
+  await app.press('DOWN');
+  assert.match(app.focused(), /^Round 20Mexico/);
+  // The card beside the list follows the focus.
+  assert.equal(app.$('list-side').querySelector('side-title').textContent, 'Mexico');
+  await app.press('UP');
+  assert.equal(app.$('list-side').querySelector('side-title').textContent, 'United States');
+  await app.press('UP');
+  assert.equal(app.focused(), 'Schedule', 'UP from the first row goes to the top bar');
+  await app.press('DOWN', 'DOWN', 'ENTER');
+  assert.equal(app.$('list-title').textContent, 'Mexico');
+  assert.ok(app.$('topbar').classList.contains('hidden'), 'the top bar shows on a weekend');
+  await app.press('BACK');
+  assert.ok(!app.$('topbar').classList.contains('hidden'));
+  assert.match(app.focused(), /^Round 20Mexico/);
+});
+
+test('gliding past Sign in does not open the sign-in screen; OK does', async () => {
+  const app = await boot({ signedOut: true });
+  await app.press('ENTER');            // Browse without signing in
+  await app.advance(300);
+  await app.press('UP');
+  await app.moveTo(/^Sign in$/, ['RIGHT']);
+  await app.advance(300);
+  assert.equal(app.screen(), 'browse');
+  await app.press('ENTER');
+  assert.equal(app.screen(), 'login');
+});
+
+const RACE_MARKERS = { starts: [{ t: RACE_START * 1000, label: 'Lights Out' }],
+  events: [{ kind: 'sc', label: 'Safety car', from: RACE_START * 1000 + 600000, to: RACE_START * 1000 + 900000 },
+    { kind: 'red', label: 'Red flag', from: RACE_START * 1000 + 1200000, to: RACE_START * 1000 + 1201000 }] };
+
+test('the seek bar marks lights out and flags as the setting says: all events, starts only, or nothing', async () => {
+  const app = await boot();
+  app.timing.state = raceTiming;
+  await play(app, 'Race');
+  app.timing.loaded();
+  app.timing.workers.at(-1).onmessage({ data: { type: 'markers', markers: RACE_MARKERS } });
+  await app.advance(600);
+  // The race video starts 15 min before lights out; the marks sit on the picture's clock (the tower's lags).
+  const html = () => app.$('osd-markers').innerHTML;
+  assert.match(html(), /mark-start" style="left:12\.60%"/);
+  assert.match(html(), /mark-sc" style="left:20\.91%;width:4\.17%"/);
+  assert.match(html(), /mark-red" style="left:29\.24%;width:0\.40%"/, 'a short red flag keeps a visible width');
+  app.context.Settings.set('timelineMarkers', 'starts');
+  await app.advance(600);
+  assert.match(html(), /mark-start/);
+  assert.doesNotMatch(html(), /mark-sc|mark-red/);
+  app.context.Settings.set('timelineMarkers', 'off');
+  await app.advance(600);
+  assert.equal(html(), '');
+});
+
+test('paused with the bar hidden, a pill says so with the lap; playing again hides it', async () => {
+  const app = await boot();
+  app.timing.state = raceTiming;
+  await play(app, 'Race');
+  app.timing.loaded();
+  app.player.pos = 1800;
+  await app.advance(1000);
+  await app.press('ENTER');            // pause: the bar shows, the pill not
+  assert.equal(app.player.paused, true);
+  assert.ok(app.$('paused-pill').classList.contains('hidden'));
+  await app.advance(5000);             // the bar hides
+  assert.ok(!app.$('paused-pill').classList.contains('hidden'));
+  assert.match(app.$('paused-pill').innerHTML, /Paused<\/span><span class="paused-info">Lap 10\/58</);
+  await app.press('ENTER');
+  assert.ok(app.$('paused-pill').classList.contains('hidden'));
+});
+
+test('the seek bar markers setting cycles all events, starts only and off, and its preview follows', async () => {
+  const app = await boot();
+  await app.press('UP');
+  await app.pick(/^Nicholas$/, ['RIGHT']);
+  await app.moveTo(/^Seek bar markers/, ['DOWN']);
+  assert.match(app.focused(), /All events$/);
+  const preview = () => app.$('list-side').querySelector('side-preview').innerHTML;
+  assert.match(preview(), /mark-sc/);
+  await app.press('ENTER');
+  assert.match(app.focused(), /^Seek bar markers.*Starts only$/);
+  assert.equal(app.context.Settings.get('timelineMarkers'), 'starts');
+  assert.doesNotMatch(preview(), /mark-sc/);
+  assert.match(preview(), /mark-start/);
+  await app.press('ENTER');
+  assert.match(app.focused(), /Off$/);
+  assert.doesNotMatch(preview(), /osd-mark/);
+  await app.press('ENTER');
+  assert.equal(app.context.Settings.get('timelineMarkers'), 'all');
+  // The spoiler-free preview blurs with the setting.
+  await app.press('UP');
+  assert.doesNotMatch(preview(), /pv-art spoiler/);
+  await app.press('ENTER');
+  assert.match(preview(), /pv-art spoiler/);
+});
+
+test('a race on a driver\'s page opens its weekend, and BACK returns to that race; a round F1 TV lacks says so', async () => {
+  const app = await boot();
+  app.net.season = () => Promise.resolve([{ round: 19, name: 'United States GP', pos: 1, points: 25, grid: 1 },
+    { round: 20, name: 'Mexico City GP', pos: 3, points: 15, grid: 2 }, { round: 21, name: 'Brazil GP', pending: true, points: 0 }]);
+  await app.press('UP');
+  await app.pick(/^Standings$/, ['RIGHT']);
+  await app.pick(/^P1.*Lando Norris/, ['DOWN']);
+  await app.advance(100);
+  assert.equal(app.$('list-title').textContent, 'Lando Norris');
+  await app.press('ENTER');            // R21: not on the season page
+  await app.advance(100);
+  assert.equal(app.toast(), 'No videos for this weekend yet.');
+  assert.equal(app.$('list-title').textContent, 'Lando Norris');
+  await app.pick(/^R19/, ['DOWN']);
+  await app.advance(100);
+  assert.equal(app.$('list-title').textContent, 'United States');
+  await app.press('BACK');
+  await app.advance(100);
+  assert.equal(app.$('list-title').textContent, 'Lando Norris');
+  assert.match(app.focused(), /^R19/);
+  await app.press('BACK');
+  assert.equal(app.$('list-title').textContent, 'Standings');
 });

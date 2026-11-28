@@ -913,19 +913,26 @@ var DiagUpload = (function () {
    * viewers who haven't been asked would skew the share), an app kept open USE_AFTER counts once (POST /starts) with
    * only the app version, whether diagnostics are on and whether the install script set it up (install_source:
    * 'installer' or 'unknown', as in app()). No ID or unit, nothing from the TV; the server counts per day.
+   * first_today / first_this_month: this TV's first counted start of the UTC day / month, for the server's count of
+   * active TVs. The UTC date of the last start the server took (LAST_START_KEY) stays outside the diagnostics state, so
+   * declining or deleting diagnostics doesn't reset it, and it moves only on a 200: a failed send is flagged again.
    * Not from personal builds (DIAG_BUILD.label: the developer's TVs).
    */
-  var USE_AFTER = 15 * 60000;
+  var USE_AFTER = 15 * 60000, LAST_START_KEY = 'f1tv.lastStart';
   function countUse() {
     try {
       if (!BASE || (typeof DIAG_BUILD !== 'undefined' && DIAG_BUILD && DIAG_BUILD.label)) return;
       setTimeout(function () {
         try {
           if (typeof Settings === 'undefined' || !Settings.get('diagnosticsAsked')) return;
-          var a = app(), v = a.version;
+          var a = app(), v = a.version, today = new Date().toISOString().slice(0, 10), last = load(LAST_START_KEY);
+          if (typeof last !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(last)) last = '';
           var body = JSON.stringify({ schema_version: 1, version: /^[0-9]+\.[0-9]+\.[0-9]+$/.test(v) ? v : 'unknown', diagnostics: enabled(),
-            install_source: a.install_source === 'installer' ? 'installer' : 'unknown' });
-          request('POST', '/starts', body, null, null, false).then(function () {}, function () {});
+            install_source: a.install_source === 'installer' ? 'installer' : 'unknown',
+            first_today: last !== today, first_this_month: last.slice(0, 7) !== today.slice(0, 7) });
+          request('POST', '/starts', body, null, null, false).then(function (r) {
+            if (r && r.status === 200) store(LAST_START_KEY, today);
+          }, function () {});
         } catch (e) { /* never in the way */ }
       }, USE_AFTER);
     } catch (e) { /* never in the way */ }

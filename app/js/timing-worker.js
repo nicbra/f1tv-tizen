@@ -3,7 +3,7 @@
  * SignalR updates from connection time so delayed viewers see timing that matches the video.
  *
  * Messages in:  { cmd: 'load', path, token, live, start }  |  { cmd: 'query', id, t }  |  { cmd: 'stop' }
- * Messages out: { type: 'loaded', info } | { type: 'error', message } | { type: 'state', id, state }
+ * Messages out: { type: 'loaded', info } | { type: 'markers', markers } | { type: 'error', message } | { type: 'state', id, state }
  */
 'use strict';
 
@@ -83,7 +83,7 @@ function apply(feed, t, d) {
       var series = d.Series, status = d.StatusSeries;
       if (series) Object.keys(series).forEach(function (k) {
         var s = series[k];
-        if (s && s.QualifyingPart != null) j.part.push([Date.parse(s.Utc) || t, s.QualifyingPart]);
+        if (s && s.QualifyingPart != null) { j.part.push([Date.parse(s.Utc) || t, s.QualifyingPart]); j.marksChanged = true; }
       });
       if (status) Object.keys(status).forEach(function (k) {
         var s = status[k];
@@ -91,10 +91,10 @@ function apply(feed, t, d) {
         j.hasStatus = true;
         var u = Date.parse(s.Utc) || t;
         if (j.from != null && u < j.from) return;
-        if (s.SessionStatus === 'Started' && (j.startedAt == null || u < j.startedAt)) j.startedAt = u;
+        if (s.SessionStatus === 'Started' && (j.startedAt == null || u < j.startedAt)) { j.startedAt = u; j.marksChanged = true; }
       });
       break;
-    case 'TrackStatus': if (d.Status != null) j.track.push([t, String(d.Status), d.Message || '']); break;
+    case 'TrackStatus': if (d.Status != null) { j.track.push([t, String(d.Status), d.Message || '']); j.marksChanged = true; } break;
     case 'DriverList': merge(j.drivers, d); break;
     case 'TimingAppData': if (d.Lines) { merge(j.stints, d.Lines); j.changed = t; } break;
     case 'TimingData':
@@ -342,6 +342,46 @@ function query(t) {
   return out;
 }
 
+// Track statuses the seek bar marks as stretches: safety car, red flag, VSC (deployed and ending).
+var TRACK_EVENTS = { '4': ['sc', 'Safety car'], '5': ['red', 'Red flag'], '6': ['vsc', 'VSC'], '7': ['vsc', 'VSC'] };
+
+/**
+ * The moments the seek bar marks, in UTC ms. starts: lights out (races and sprints), each qualifying part (Q1-Q3,
+ * SQ1-SQ3). events: safety car, VSC and red flag stretches, from their status to the next other one (the session's
+ * end, or null while it is still on live).
+ */
+function markers(j) {
+  var starts = [], events = [], type = j.info.Type || '', sprint = /sprint/i.test(j.info.Name || '');
+  if (type === 'Race') {
+    var lightsOut = j.hasStatus ? j.startedAt : j.clockStartedAt;
+    if (lightsOut != null) starts.push({ t: lightsOut, label: 'Lights Out' });
+  } else if (type === 'Qualifying') {
+    var lastPart = null;
+    j.part.forEach(function (p) {
+      if (!(p[1] > 0) || p[1] === lastPart || (j.from != null && p[0] < j.from)) return;
+      lastPart = p[1];
+      starts.push({ t: p[0], label: (sprint ? 'SQ' : 'Q') + p[1] });
+    });
+  }
+  var open = null;
+  j.track.forEach(function (tr) {
+    var ev = TRACK_EVENTS[tr[1]];
+    if (open && (!ev || ev[0] !== open.kind)) { open.to = tr[0]; events.push(open); open = null; }
+    if (ev && !open && !(j.from != null && tr[0] < j.from)) open = { kind: ev[0], label: ev[1], from: tr[0], to: null };
+  });
+  if (open) { open.to = j.end != null && j.end > open.from ? j.end : null; events.push(open); }
+  return { starts: starts, events: events };
+}
+
+/** Tells the page the markers when they changed (once loaded, and as live statuses arrive). */
+function postMarkers(j) {
+  j.marksChanged = false;
+  var m = markers(j), sig = JSON.stringify(m);
+  if (sig === j.marksSig) return;
+  j.marksSig = sig;
+  self.postMessage({ type: 'markers', markers: m });
+}
+
 function start(m) {
   job = emptyJob(m.path, m.token);
   var j = job;
@@ -349,6 +389,7 @@ function start(m) {
     if (job !== j) return;
     if (m.live && staleForLive(j, m.start)) return startLive(m);
     self.postMessage({ type: 'loaded', info: { type: j.info.Type, name: j.info.Name, drivers: Object.keys(j.drivers).length } });
+    postMarkers(j);
     // Live, with the archive already written as it goes: what comes after it arrives on the real-time feed.
     if (m.live) { j.afterArchive = true; connect(j); }
   }).catch(function (err) {
@@ -461,12 +502,16 @@ function connect(j) {
             if (!announced) {
               announced = true;
               self.postMessage({ type: 'loaded', info: { type: j.info.Type, name: j.info.Name, live: true } });
+              postMarkers(j);
             }
           } else if (msg.type === 1 && msg.target === 'feed' && msg.arguments) {
             var a = msg.arguments;
             apply(a[0], Date.parse(a[2]) || Date.now(), a[1]);
           }
         });
+        // A live track status (or start) changes the seek bar's marks; after an archive, also before its own
+        // 'loaded' (the archive's was sent).
+        if (j.marksChanged && (announced || j.afterArchive)) postMarkers(j);
         // Within 3 s of the first unsnapshotted change; later messages (heartbeats) must not postpone it.
         if (!j.flushTimer) j.flushTimer = setTimeout(function () { j.flushTimer = null; flush(j); }, SNAPSHOT_MS);
       };
