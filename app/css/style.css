@@ -38,7 +38,6 @@
   --muted: #98a8c4;
   --text: #ffffff;
   --red: #e10600;                         /* signal only: LIVE, progress, the main action */
-  --live-text: #ff5c52;                   /* "Live" beside the seek bar: red, readable over video */
   --live-go: #a9c8ff;                     /* "Watch live" when behind */
   --focus: #ffffff;
   --overlay: rgba(12, 18, 32, 0.94);      /* midnight slate over video */
@@ -96,7 +95,7 @@ html, body {
 
 .btn { padding: 18px 40px; border-radius: 999px; background: var(--surface-hi); color: var(--text);
   font-size: 28px; font-weight: 600; border: 3px solid transparent; transition: transform 0.08s ease-out; }
-.btn.focused { background: var(--red); border-color: #fff; box-shadow: 0 6px 24px rgba(225, 6, 0, 0.45); transform: scale(1.04); }
+.btn.focused { background: var(--red); border-color: #fff; transform: scale(1.04); }
 
 /* Top bar: one for the menu's pages (Home, Schedule, Standings, Archive, ..., the account), on a solid page. */
 .topbar { position: absolute; top: 0; left: 0; width: 1920px; z-index: 15; height: 110px; padding: 0 80px; display: flex; align-items: center;
@@ -140,10 +139,10 @@ html, body {
   text-transform: uppercase; letter-spacing: 1.5px; white-space: nowrap; overflow: hidden; }
 .browse-hero-rail { overflow: hidden; text-overflow: ellipsis; }
 .browse-hero-meta .badge { margin-right: 14px; padding: 3px 14px; border-radius: 999px; font-size: 17px; font-weight: 700;
-  letter-spacing: 0.5px; color: var(--text); background: rgba(255, 255, 255, 0.14); }
-.browse-hero-meta .badge.live { background: var(--red); }
+  letter-spacing: 0.2px; text-transform: none; color: var(--text); background: rgba(255, 255, 255, 0.14); }
+.browse-hero-meta .badge.live { background: rgba(12, 18, 32, 0.7); border: 2px solid var(--muted); padding: 1px 12px; }
 .browse-hero-meta .badge.live:before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 50%;
-  background: #fff; margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
+  background: var(--red); margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
 .browse-hero-meta .badge.soon { background: rgba(12, 18, 32, 0.7); border: 2px solid rgba(255, 255, 255, 0.45); padding: 1px 12px; }
 .browse-hero-title { margin-top: 14px; font-size: 44px; font-weight: 700; line-height: 1.14; max-height: 100px; overflow: hidden; }
 .browse-hero-sub { margin-top: 10px; font-size: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -183,10 +182,12 @@ html, body {
 .tile.focused .tile-title { color: #ffffff; font-weight: 600; }
 .tile-sub { font-size: 18px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile-badge { position: absolute; left: 12px; top: 12px; z-index: 1; background: var(--red); padding: 4px 12px;
-  border-radius: 999px; font-size: 16px; font-weight: 700; letter-spacing: 0.4px; text-transform: uppercase;
+  border-radius: 999px; font-size: 17px; font-weight: 700; letter-spacing: 0.2px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4); }
 .tile-badge.soon { background: rgba(12, 18, 32, 0.86); border: 2px solid rgba(255, 255, 255, 0.5); padding: 2px 11px; }
 .tile-badge.done { background: rgba(12, 18, 32, 0.86); }
+/* LIVE as in the lists: an outline pill (dark under it, for the artwork) with only its dot red. */
+.tile-badge.live { background: rgba(12, 18, 32, 0.86); border: 2px solid var(--muted); padding: 2px 11px; }
 .tile.upcoming .tile-img { opacity: 0.6; }
 .tile.upcoming.focused .tile-img { opacity: 0.9; }
 .empty { padding: 40px 80px; color: var(--muted); }
@@ -223,6 +224,16 @@ html, body {
 .feed .feed-type { color: var(--muted); font-size: 22px; }
 .feed.focused .feed-type { color: var(--focus-muted); }
 .feeds-hint { margin-top: 26px; font-size: 22px; color: var(--muted); }
+/* A broadcast not on air yet: the artwork across the whole screen (no curtain), a solid card on it, lower left. */
+.wait-card { display: none; position: absolute; left: 80px; bottom: 80px; width: 760px; padding: 30px 36px 34px; box-sizing: border-box;
+  background: var(--overlay); border-radius: 6px; }
+#screen-feeds.waiting .wait-card { display: block; }
+#screen-feeds.waiting .feeds-info { display: none; }
+#screen-feeds.waiting .feeds-frame { top: 0; left: 0; right: 0; bottom: 0; width: auto; height: auto; border: none; border-radius: 0; }
+.wait-time { font-size: 22px; color: var(--muted); margin-top: 6px; }
+.wait-clock { font-family: 'F1 Display', 'Titillium Web', sans-serif; font-size: 64px; font-weight: 700; margin-top: 22px;
+  line-height: 1.1; font-variant-numeric: tabular-nums; }
+.wait-label { font-size: 20px; color: var(--muted); margin-top: 6px; }
 
 /* Player */
 /* AVPlay draws video on a hardware plane behind the page, so the page must be see-through. */
@@ -290,13 +301,11 @@ body.avplay #video, body.avplay #video2 { display: none; }
   background: #fff; box-shadow: 0 0 0 4px rgba(225, 6, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.6); }
 .osd-marker { position: absolute; bottom: -8px; width: 4px; height: 24px; margin-left: -2px; border-radius: 2px; background: #fff;
   box-shadow: 0 0 12px rgba(255, 255, 255, 0.75); }
-/* The jump preview above the bar: time and how far, then lap or flag, then time of day. Grows upwards. */
+/* The jump preview above the bar: the time it jumps to, then lap or flag, then time of day. Grows upwards. */
 .osd-bubble { position: absolute; bottom: 30px; transform: translateX(-50%); background: var(--overlay);
   border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
   padding: 12px 20px; font-size: 30px; font-weight: 700; white-space: nowrap; text-align: center; font-variant-numeric: tabular-nums; }
 .bubble-main { display: inline-block; vertical-align: middle; }
-.bubble-delta { display: inline-block; vertical-align: middle; margin-left: 12px; padding: 1px 10px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14); font-size: 19px; font-weight: 700; color: rgba(255, 255, 255, 0.9); }
 .bubble-info { font-size: 21px; font-weight: 600; color: var(--text); margin-top: 4px; }
 .bubble-info.flag-yellow { color: #f5d200; }
 .bubble-info.flag-sc { color: #ff9d00; }
@@ -316,10 +325,10 @@ body.avplay #video, body.avplay #video2 { display: none; }
 .tower-on .paused-pill { left: 380px; }
 /* Live, beside the seek bar (NRK-style): at live a red dot and the word, no fill; behind live a quiet slate button. */
 .live-badge { display: inline-flex; align-items: center; flex: none; height: 52px; margin: 58px 0 0 28px; padding: 0 20px;
-  border-radius: 6px; border: 2px solid transparent; color: var(--live-text); font-size: 24px; font-weight: 600; line-height: 1;
+  border-radius: 6px; border: 2px solid transparent; color: #ffffff; font-size: 24px; font-weight: 600; line-height: 1;
   white-space: nowrap; }
 .live-badge:before { content: ''; display: inline-block; width: 14px; height: 14px; border-radius: 50%; flex: none;
-  margin-right: 12px; background: var(--red); box-shadow: 0 0 0 5px rgba(225, 6, 0, 0.32); }
+  margin-right: 12px; background: var(--red); }
 .live-badge.behind { background: var(--surface-hi); color: var(--live-go); }
 .live-badge.behind:before { display: none; }
 .live-badge.focused { border-color: #ffffff; background: var(--surface-hi); }
@@ -389,6 +398,16 @@ body.avplay #video, body.avplay #video2 { display: none; }
   border: 1px solid rgba(255, 255, 255, 0.1); white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
 .list-row.focused .badge { background: rgba(255, 255, 255, 0.14); color: #ffffff; border-color: rgba(255, 255, 255, 0.2); }
 .list-row .badge.live, .list-row.focused .badge.live { background: var(--red); border-color: var(--red); color: #ffffff; }
+/* Broadcast and weekend status (schedule, weekend list): muted outline pills of one width (set by "This weekend"),
+   white outline in a focused row; LIVE keeps only a red dot (below). */
+.list-row .badge.status, .list-row .badge.status.live { min-width: 170px; text-align: center; background: transparent;
+  border: 2px solid rgba(152, 168, 196, 0.38); color: #ffffff; padding: 3px 14px; }
+.list-row .badge.status.on, .list-row .badge.status.live { border-color: var(--muted); }
+.list-row.focused .badge.status, .list-row.focused .badge.status.live { background: transparent; border-color: #ffffff; }
+.list-row .badge.status.live:before { background: var(--red); }
+/* A live broadcast's progress along the row's foot, from its scheduled start to its end. */
+.row-progress.live-bar { height: 6px; background: var(--muted); border-radius: 0; opacity: 1; }
+.list-row.focused .row-progress.live-bar { height: 9px; }
 /* A setting that is on: a cool-white pill (red is for what is live). */
 .list-row .badge.on { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.5); color: #ffffff; }
 .list-row.focused .badge.on { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.5); color: #ffffff; }
@@ -397,7 +416,7 @@ body.avplay #video, body.avplay #video2 { display: none; }
 .list-row.info { background: transparent; border: none; padding: 6px 26px; }
 
 /* The card beside a list (list-split): a framed 16:9 picture or preview, then its words. */
-.side-card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.side-card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; position: relative; }
 .side-art { position: relative; height: 338px; overflow: hidden; background: #0f1829; }
 .side-art.empty { background: linear-gradient(135deg, #20232e 0%, #0f1829 100%); }
 .side-img { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: center / cover no-repeat; transition: opacity 0.14s ease-out; }
@@ -420,10 +439,33 @@ body.avplay #video, body.avplay #video2 { display: none; }
 .side-facts { margin-top: 10px; font-size: 21px; line-height: 1.5; color: var(--text); }
 .side-facts:empty { display: none; }
 .side-fact-label { color: var(--muted); }
-.side-badge { display: inline-block; margin-top: 16px; padding: 4px 16px; border-radius: 999px; font-size: 19px; font-weight: 700;
-  background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.14); white-space: nowrap; }
-.side-badge.live { background: var(--red); border-color: var(--red); }
-.side-badge.on { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.5); }
+.side-badge { display: inline-block; margin-top: 16px; padding: 3px 16px; border-radius: 999px; font-size: 19px; font-weight: 700;
+  background: transparent; border: 2px solid rgba(152, 168, 196, 0.38); white-space: nowrap; }
+.side-badge.live, .side-badge.on { border-color: var(--muted); }
+.side-badge.live:before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--red);
+  margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
+.side-left { font-size: 19px; color: var(--muted); margin-left: 14px; }
+.side-progress { position: absolute; left: 0; bottom: 0; height: 6px; background: var(--muted); }
+/* The series before a broadcast's eyebrow: its logo, else F1's short name in a neutral pill. */
+/* The card's foot: status pill and time left on the left, the series' logos on the right, in one row (no overlap). */
+.side-foot { display: flex; align-items: center; margin-top: 16px; min-height: 44px; }
+.side-foot .side-badge { margin-top: 0; }
+.card-marks { margin-left: auto; padding-left: 20px; white-space: nowrap; }
+/* Weekend and broadcast cards keep one height while scrolling (the foot at the bottom). */
+.side-card.steady { display: flex; flex-direction: column; min-height: 700px; }
+.side-card.steady .side-art { flex: none; }
+.side-card.steady .side-body { flex: 1; display: flex; flex-direction: column; }
+.side-card.steady .side-foot { margin-top: auto; padding-top: 16px; }
+/* Series logos (img/logo.png, img/series/: F2 and F3 the series' own with white lettering, F1A a wide wordmark), sized
+   so each reads alike. */
+.series-logo { display: inline-block; vertical-align: middle; }
+.series-logo.card { height: 24px; margin-left: 22px; }
+.series-logo.card.series-f2, .series-logo.card.series-f3 { height: 44px; }
+.series-logo.card.series-f1a { height: 15px; }
+.series-logo.card.series-psc { height: 48px; }
+.wait-card .card-marks { position: absolute; right: 36px; bottom: 34px; padding-left: 0; }
+.series-pill { display: inline-block; margin-left: 14px; padding: 1px 10px; border-radius: 4px; letter-spacing: 0.5px; font-size: 16px;
+  background: var(--surface-hi); border: 1px solid rgba(185, 208, 245, 0.22); color: #ffffff; }
 .side-note { font-size: 20px; color: var(--muted); margin-top: 14px; line-height: 1.35; }
 
 /* Settings previews (in the side card's picture): what the focused setting changes. */
@@ -642,7 +684,7 @@ video::cue { font-family: 'Noto Sans Subtitle', Arial, sans-serif; font-size: 38
 /* Live markers */
 @keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .tile-badge.live:before, .list-row .badge.live:before { content: ''; display: inline-block; width: 10px; height: 10px;
-  border-radius: 50%; background: #fff; margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
+  border-radius: 50%; background: var(--red); margin-right: 8px; vertical-align: 1px; animation: livePulse 1.4s ease-in-out infinite; }
 .topnav .nav-item.has-live:after { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none;
   background: var(--red); margin-left: 10px; vertical-align: 0; animation: livePulse 1.4s ease-in-out infinite; }
 

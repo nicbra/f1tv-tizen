@@ -296,7 +296,7 @@ async function boot(options = {}) {
     }
     if (/127\.0\.0\.1:18765\/ping/.test(url)) return { ok: true, status: 200, text: async () => 'ok' };   // the stream helper
     // options.fetch(url): an answer of the test's own, or null.
-    const own = options.fetch && options.fetch(url);
+    const own = options.fetch && options.fetch(url, init);
     if (own) return Object.assign({ ok: true, status: 200, url }, own);
     if (/livetiming.*\/2025\/Index\.json$/.test(url)) return { ok: true, status: 200, text: async () => JSON.stringify(TIMING_INDEX) };
     return { ok: false, status: 404, text: async () => '' };
@@ -530,6 +530,7 @@ async function boot(options = {}) {
   const app = {
     mvSoft,
     context, clock, net, player, timing, requests, exits, saved, $, deferred, api, auth, stats, store, windowListeners, uploads, combos,
+    document,
     advance: (ms) => clock.advance(ms),
     async press(...names) {
       for (const name of names) {
@@ -1232,7 +1233,9 @@ test('Schedule focuses the next weekend, and BACK walks back through the lists t
   await app.pick(/^Schedule$/, ['RIGHT']);
   assert.equal(app.screen(), 'list');
   assert.match(app.focused(), /^Round 20Mexico/);
-  assert.match(app.$('list-inner').textContent, /Round 19United States.*Replays/);
+  // A past weekend has no pill (its row is dimmed); an upcoming one counts down.
+  assert.match(app.$('list-inner').textContent, /Round 19United States/);
+  assert.doesNotMatch(app.$('list-inner').textContent, /Replay/);
   await app.press('ENTER');
   assert.equal(app.$('list-title').textContent, 'Mexico');
   assert.match(app.$('list-sub').textContent, /No broadcast schedule/);
@@ -4087,11 +4090,91 @@ test('Schedule shows each country\'s flag in its row, on the card and in the wee
   await app.pick(/^Schedule$/, ['RIGHT']);
   const flags = (root) => root.querySelectorAll('.flag').map((e) => e.src);
   assert.deepEqual(flags(app.$('list-inner')), ['https://ott-img.formula1.com/countries/22.png'], 'only the meeting with a country key');
-  await app.pick(/United States/, ['UP']);
+  await app.press('UP');
+  await app.advance(200);
+  assert.match(app.focused(), /United States/);
   assert.deepEqual(flags(app.$('list-side')), ['https://ott-img.formula1.com/countries/22.png']);
   await app.press('ENTER');
   await app.advance(100);
   assert.deepEqual(flags(app.$('list-title')), ['https://ott-img.formula1.com/countries/22.png']);
+});
+
+test('Schedule\'s card shows the series racing at each weekend, from F1 TV\'s search', async () => {
+  const asked = [];
+  const app = await boot({ fetch: (url) => {
+    if (!/\/PAGE\/SEARCH\/VOD\//.test(url)) return null;
+    asked.push(decodeURIComponent(/filter_Series=([^&]+)/.exec(url)[1]));
+    // F2 races at the United States weekend (1297) only; F3, F1 Academy and the Porsche Supercup nowhere.
+    const items = /FORMULA 2/.test(decodeURIComponent(url))
+      ? [{ metadata: { year: '2026', emfAttributes: { MeetingKey: '1297', Series: 'FORMULA 2' } } }] : [];
+    return { text: async () => JSON.stringify({ resultObj: { total: items.length, containers: items } }) };
+  } });
+  await app.press('UP');
+  await app.pick(/^Schedule$/, ['RIGHT']);
+  await app.advance(100);
+  assert.deepEqual(asked.sort(), ['F1 ACADEMY', 'FORMULA 2', 'FORMULA 3', 'PORSCHE'], 'one search per support series');
+  assert.equal(app.$('list-inner').querySelectorAll('.series-logo').length, 0, 'no logos in the rows');
+  await app.press('UP');
+  await app.advance(200);
+  assert.match(app.focused(), /United States/);
+  assert.deepEqual(app.$('list-side').querySelectorAll('.series-logo').map((i) => i.alt), ['F1', 'F2'], 'the card: every series');
+  // Kept for 6 hours: Schedule again asks nothing.
+  await app.press('BACK');
+  await app.pick(/^Schedule$/, ['RIGHT', 'LEFT']);
+  await app.advance(100);
+  assert.equal(asked.length, 4);
+});
+
+test('the player names a weekend broadcast\'s series before its title', async () => {
+  const app = await boot();
+  await play(app, 'Race');
+  assert.equal(app.$('osd-title').textContent, 'FORMULA 1 – Race');
+});
+
+test('a long OK on a tile opens its menu, which adds it to My List or takes it off; a short OK opens it as always', async () => {
+  const sent = [];
+  let inList = false;
+  const app = await boot({ fetch: (url, init) => {
+    if (/\/CONTENT\/USERSELECTIONS\//.test(url) && init && init.method === 'POST') {
+      const id = Object.keys(JSON.parse(init.body))[0];
+      return { text: async () => JSON.stringify({ resultObj: { [id]: { user: { selections: { myList: { selected: inList } } } } } }) };
+    }
+    if (/\/USERS\/LISTS\/MYLIST$/.test(url)) {
+      sent.push(init.method + ' ' + init.body);
+      inList = init.method === 'PUT';
+      return { text: async () => JSON.stringify({ resultCode: 'OK' }) };
+    }
+    return null;
+  } });
+  const release = (code) => (app.document.listeners.keyup || []).forEach((fn) => fn({ keyCode: code, preventDefault() {} }));
+  await app.moveTo(/Race/);
+  release(40);                                     // the remote reports releases: long presses are on
+  const hold = async (ms) => {
+    app.document.listeners.keydown.forEach((fn) => fn({ keyCode: 13, preventDefault() {} }));
+    for (let t = 100; t < ms; t += 100) {          // the remote's repeats while OK is held
+      await app.advance(100);
+      app.document.listeners.keydown.forEach((fn) => fn({ keyCode: 13, repeat: true, preventDefault() {} }));
+    }
+    await app.advance(100);
+    release(13);
+    await app.advance(50);
+  };
+  await hold(800);
+  assert.equal(app.screen(), 'browse', 'a long press does not open the video');
+  assert.ok(!app.$('dialog').classList.contains('hidden'), 'the menu is open');
+  assert.equal(app.focused(), 'Add to My List');
+  await app.press('ENTER');
+  await app.advance(100);
+  assert.deepEqual(sent, ['PUT {"contentId":101}']);
+  assert.equal(app.$('toast').textContent, 'Added to My List');
+  await hold(800);
+  assert.equal(app.focused(), 'Remove from My List');
+  await app.press('ENTER');
+  await app.advance(100);
+  assert.deepEqual(sent, ['PUT {"contentId":101}', 'DELETE {"contentId":101}']);
+  await hold(200);                                 // a short press opens the video
+  assert.ok(app.$('dialog').classList.contains('hidden'));
+  assert.notEqual(app.screen(), 'browse');
 });
 
 test('a meeting with only an end date does not take the focus as this weekend', async () => {
@@ -4547,14 +4630,55 @@ test('BACK to a weekend list shows the badges as they are now', async () => {
   await app.pick(/^Schedule$/, ['RIGHT']);
   await app.pick(/^Round 19United States/, ['UP']);
   await app.advance(100);
-  assert.match(app.$('list-inner').textContent, /Practice 2.*in 2 h/);
+  assert.match(app.$('list-inner').textContent, /Practice 2.*In 2 hours/);
   await app.pick(/Practice 1/, ['UP', 'DOWN']);          // watch the replay of P1
   await app.advance(100);
   assert.equal(app.screen(), 'feeds');
   await app.advance(95 * 60000);                         // 95 minutes later P2 is 25 minutes away
   await app.press('BACK');
   assert.equal(app.screen(), 'list');
-  assert.match(app.$('list-inner').textContent, /Practice 2.*in 25 min/, app.$('list-inner').textContent);
+  assert.match(app.$('list-inner').textContent, /Practice 2.*In 25 min/, app.$('list-inner').textContent);
+});
+
+test('a broadcast opened before F1 has it on air waits on its artwork and opens by itself once it is on air', async () => {
+  const start = NOW / 1000 + 30 * 60;
+  const later = event(106, 'Practice 2', 'FOM_SESSION_11401', start);
+  later.metadata.contentSubtype = 'LIVE_EVENT';
+  later.metadata.uiSeries = 'F2';
+  Object.assign(later.metadata.emfAttributes, { sessionEndDate: String((start + 3600) * 1000), Meeting_Number: '19',
+    Circuit_Official_Name: 'Circuit of the Americas' });
+  const app = await boot({ pages: { '/PAGE/1297': [{ layout: 'interactive_schedule', retrieveItems: { resultObj: { containers: [{ eventName: 'ALL', events: [later] }] } } }] } });
+  let asked = 0;
+  // F1's answer until the broadcast is on air (ACN_3001, HTTP 404).
+  app.net.video = () => {
+    asked++;
+    return Promise.reject(Object.assign(new Error('Content is of type Pre-Live / Unavailable'),
+      { status: 404, forViewer: true, data: { resultCode: 'KO', errorDescription: 'ACN_3001', message: 'Content is of type Pre-Live / Unavailable' } }));
+  };
+  const waiting = () => app.$('screen-feeds').classList.contains('waiting');
+  await app.press('UP');
+  await app.pick(/^Schedule$/, ['RIGHT']);
+  await app.pick(/^Round 19United States/, ['UP']);
+  await app.advance(100);
+  // The weekend's card shows the highlighted broadcast: its series, name and when.
+  const card = app.$('list-side');
+  assert.equal(card.querySelector('.series-logo').src, 'img/series/f2.svg', 'the series\' logo');
+  assert.match(card.textContent, /Round 19.*Practice 2.*Circuit of the Americas.*Wed 28 Oct, 21:30–22:30 · 1 h.*In 30 min/);
+  await app.pick(/Practice 2/, ['DOWN', 'UP']);
+  await app.advance(100);
+  assert.equal(app.screen(), 'feeds');
+  assert.ok(waiting(), 'the waiting card shows');
+  assert.equal(app.$('wait-title').textContent, 'Practice 2');
+  assert.match(app.$('wait-clock').textContent, /^(30:00|29:5\d)$/);
+  assert.doesNotMatch(app.$('feeds-sub').textContent, /Pre-Live|Could not/, 'no technical text');
+  await app.advance(15 * 60000);
+  assert.ok(asked > 1, 'F1 was asked again');
+  assert.ok(waiting(), 'still waiting while F1 says it is not on air');
+  // On air 14 min early (as the F2 Feature Race in Qatar 2026): it opens without waiting for the clock.
+  app.net.video = (id) => Promise.resolve({ metadata: JSON.parse(JSON.stringify(VIDEOS[id])) });
+  await app.advance(16000);
+  assert.ok(!waiting(), 'the broadcast opened');
+  assert.ok(['feeds', 'player'].includes(app.screen()), app.screen());
 });
 
 test('OK on a feed says F1 TV could not be reached when signing in again fails', async () => {

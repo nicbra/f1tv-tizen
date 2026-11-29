@@ -22,6 +22,8 @@ This guide defines the visual language, interaction model, and technical guardra
 
 Use calm, solid NRK-style midnight slate-blue surfaces with clean flat-to-subtle elevation — matching the clarity of NRK TV's dark player and menus.
 
+![Colour tokens on the base canvas](style/tokens.svg)
+
 | Token | Value | Use |
 | --- | --- | --- |
 | `--bg` | `#0c1220` | Base canvas across all non-video screens |
@@ -33,10 +35,13 @@ Use calm, solid NRK-style midnight slate-blue surfaces with clean flat-to-subtle
 | `--text` | `#ffffff` | Primary headlines and resting row labels |
 | `--muted` | `#98a8c4` | Secondary metadata, timestamps, descriptions |
 | `--grey` | `#63728c` | Tertiary / disabled / fallback team bar |
-| `--red` | `#e10600` | **Signal only:** `LIVE` pills, progress bar, primary CTA focus, header live dot |
+| `--red` | `#e10600` | **Signal only:** live dots (every `LIVE` pill is a dark outline pill with a red dot: lists, Home tiles, Home hero), the player's progress bar, primary CTA focus, header live dot |
 | `--overlay` | `rgba(12, 18, 32, 0.94)` | Player overlays, watch options drawer, seek bubble, toasts |
 
 ### Semantic Broadcast Colours (Timing & Flags)
+
+![Timing and flag colours](style/broadcast.svg)
+
 - **Overall fastest / purple sector:** `#b65cff`
 - **Personal best / green / positions gained:** `#3ccf6e`
 - **Yellow flag / normal sector:** `#f5d200`
@@ -56,14 +61,17 @@ Focus must snap to the eye instantaneously from 3 metres away without harsh red 
 
 - **List rows, feed rows, and watch options rows (`.focused`):**
   - **Dark slate lift plus a crisp white frame:** `background: var(--surface-hi); color: var(--text); border: 2px solid #ffffff;`. Resting rows carry a `2px solid transparent` border (panel rows also the same margin and padding), so focus never shifts a row. No left stripe, no solid white slab, no shadow (a blurred shadow costs the TV's GPU a repaint on every move). Secondary text (`.when`, `small`, `.feed-type`) turns `--focus-muted`.
-  - Team colour bars (`row-colour`) and racing numbers (`.feed-num`) keep their real team colour on the dark slate; `LIVE` pills stay `#e10600`; a setting that is on (`.badge.on`) is a cool-white outline pill.
+  - Team colour bars (`row-colour`) and racing numbers (`.feed-num`) keep their real team colour on the dark slate; a setting that is on (`.badge.on`) is a cool-white outline pill.
+  - **Status pills** (`.badge.status`: Schedule and the weekend list): transparent, `2px` muted outline (`rgba(152, 168, 196, 0.38)`, `--muted` for `This weekend` and `LIVE`), white text, white outline in a focused row, one width for every row (`min-width: 170px`, set by `This weekend`). `LIVE` keeps red only in its pulsing dot. Past weekends and broadcasts get no pill (no `Replay(s)`): the dimmed row says it.
+  - **Countdowns:** `In 45 min` under an hour, `In 1 hour` / `In 14 hours` (whole hours, rounded down) up to two days, then `In 3 days`.
+  - **Live progress:** a live broadcast's row (and its side card) carries a `6px` `--muted` bar (`9px` in the focused row) along its foot, from the scheduled start to the scheduled end; it follows the clock every 30 s.
 - **Media tiles (`.tile.focused .tile-img`):** Crisp `3px solid #ffffff` perimeter ring and `transform: scale(1.035)` (`transition: transform 0.08s ease-out`), no blurred shadow. Focused tile title brightens to `#ffffff` (`font-weight: 600`).
 - **Top navigation items (`.nav-item`):**
   - **Flat underline tabs, no pill bubbles:** transparent, `border-bottom: 3px solid transparent`, `border-radius: 0`, `color: var(--muted)`.
   - **Active section:** white text with a `3px` F1-red underline (`border-bottom-color: var(--red)`).
   - **Focused in top bar:** white text, `rgba(255, 255, 255, 0.08)` fill, `5px 5px 0 0` corners and a white underline.
   - **Geometry:** `inline-flex`, `height: 52px`, `padding: 0 18px`, `margin-right: 10px`, `line-height: 1`, text centred with `align-items: center` (also the account monogram and the live dot). No block padding or `vertical-align` for centring.
-- **Dialog / action buttons (`.btn.focused`):** Crisp `--red` (`#e10600`) pill with `#ffffff` text and border (or inverted white for secondary actions).
+- **Dialog / action buttons (`.btn.focused`):** Crisp `--red` (`#e10600`) pill with `#ffffff` text and border (or inverted white for secondary actions), `scale(1.04)`, no glow or shadow.
 
 ---
 
@@ -104,7 +112,7 @@ Never rely on raw `"BACK"` text or Unicode arrows (`◀`, `▶`, `▲`, `▼`, `
   - `6px` — Media tiles, hero and preview frames, side cards, dialogs, timing tower, chart readout, up next card, toasts, seek bubble, stat tiles, multiview and settings previews.
   - `5px` — List rows, feed rows, panel rows, multiview layout thumbnails.
   - `50%` — Portraits and avatars.
-  - `999px` — Buttons, status badges (`LIVE`, `Replay`), setting value chips, seek track.
+  - `999px` — Buttons, status badges (`LIVE`, `Replay`, written in sentence case, never forced to capitals), setting value chips, seek track.
 - **Cleanly framed artwork (no muddy fade-to-black):**
   - **Home hero:** Half-width stage on solid `--bg`, behind the rails (`.browse-hero`: `top: 110px`, `height: 540px`, `z-index: 0`). Words on the left half (`left: 80px`, `width: 820px`); the artwork on the right half (`960 × 540`, 16:9, `6px 0 0 6px`), with only a restrained `160px` left and `180px` bottom feather into `--bg` (no full-width dark curtain). `.rails` (`z-index: 2`, transparent, `top: 410px` with the hero) pass in front of the lower ~240px of the picture; `.rail-title` has a soft text shadow to stay sharp there. Respects Spoiler-free blur inside the frame.
     - **Artwork:** when the same video sits in two rails with different pictures (a session card and a clean `landscape_hero_web` photo), the tile gets `heroImage` and the hero shows the clean one; spoiler-free mode still applies to it.
@@ -112,6 +120,11 @@ Never rely on raw `"BACK"` text or Unicode arrows (`◀`, `▶`, `▲`, `▼`, `
     - **Description (`.browse-hero-desc`):** F1's `longDescription` (else `shortDescription`), `21px`, `rgba(255, 255, 255, 0.76)`, two lines at most (`-webkit-line-clamp: 2`, `max-height: 56px`). Left out when it only repeats the title. **Spoiler-free mode hides it** wherever the artwork is blurred (replays, highlights), since words can give the result away; live, upcoming and page tiles keep it.
     - Title at most `100px` (two lines), so meta, title, subtitle and description fit the left half.
   - **Schedule:** Clean 2-column split — scrollable season round list on the left (~56%), and a **framed dynamic Grand Prix preview card** on the right (~40%) showing that round's `pictureUrl` artwork, circuit/country, dates, and status badge.
+  - **Race weekend:** the same split; the card shows the **highlighted broadcast**, not the weekend: its artwork, the round,  the session's name, weekend · circuit, `Sun 29 Nov, 13:00–14:10 · 1 h 10 min`, track length (F1 sessions) and race laps (the F1 race only), F1's description when it isn't the title, and the status pill (live: time left and the progress bar). Rows without a broadcast (All videos) show the weekend's card.
+  - **Card foot** (`.side-foot`): the status pill and time left on the left, the **series logos** on the right in the same row, so they never cover the words. A broadcast shows its own series; a weekend every series racing there (F1, then F2/F3/F1A/PSC as known from F1 TV's search). Logos are bundled in `img/logo.png` and `img/series/` (F2/F3 lettering white; PSC the Porsche Supercup's own); a series without one gets F1's short name in a neutral `--surface-hi` pill. List rows carry no logos.
+  - **Steady cards:** weekend and broadcast cards keep `min-height: 700px` (foot at the bottom), so the card doesn't jump while scrolling.
+  - **Player title:** a weekend broadcast is titled with its series, `FORMULA 2 – Feature Race` (left out when the title already starts with it, as `F2 Post-Qualifying Press Conference`).
+  - **Not on air yet:** a broadcast opened before F1 puts it on air shows its artwork across the whole screen (the one place artwork isn't framed; still no curtain) with a solid `--overlay` card lower left: round, name, weekend · circuit, time and length, and a large clock (`34:12` in the last hour, else `In 14 hours`, then `Starting soon`). It opens by itself once F1 has it on air.
   - **Feeds Picker:** Clean 2-column layout — feed list on the left, framed session artwork + metadata card on the right (or clean restrained tone over solid `--bg`), never muddy text over bright cars.
 - **No mid-line clipping:** Vertically scrolling lists (`.list-body`, `.feeds-wrap`, `.panel-wrap`, `.rails`) keep clean top/bottom fade edges (`::before` when scrolled, `::after` at bottom) using solid `--bg` fades so rows never slice mid-character.
 
@@ -134,6 +147,7 @@ Motion must feel **snappy and immediate** on a TV remote.
 
 - Top-level sections (`Home`, `Schedule`, `Standings`, `Archive`, `Shows`, `Documentaries`, `My List`, `Account`) share **one persistent `.topbar`** at the top of the screen.
 - **Highlight-to-switch:** When focus is in `.topbar`, pressing `◀` / `▶` highlights the next tab and switches to it automatically after a **220ms debounce** (so rapid presses, ~150–200ms apart on a remote, skip intermediate tabs without firing wasted network calls). Focus stays in the top bar while gliding left/right, and a tab that finishes loading after you glided past it never pulls the focus back to itself.
+- **Long `OK` (0.6 s) on a video** (a page's tile, a weekend's broadcast) opens a small menu: `Add to My List` / `Remove from My List` (as F1 TV says it stands), `Cancel`. A short `OK` acts as always. Only on remotes that report key releases (else `OK` acts at once).
 - Pressing **`▼`** (or **`OK`**) drops focus straight into the active tab's content (at once, without waiting for the debounce). Pressing **`▲`** from the top content row returns focus to the top bar.
 - **Return (`BACK`) on a menu page** (Home, Schedule, Standings, Archive, Shows, the account): from the page's content it moves the focus up to that tab in the top bar; from the top bar it goes back to the tab you came from (or Home), and on Home it exits.
 - Drill-down screens (Race Weekend, Driver Profile, Team, Championship Battle chart, Feeds Picker, Player, Version, sub-pages of Archive/Shows) hide `.topbar`, show a clean screen header, and Return steps back to the exact focused item at once.
@@ -158,7 +172,8 @@ Motion must feel **snappy and immediate** on a TV remote.
 
 - **Restrained, clean player chrome:** Instead of heavy black Netflix curtains swallowing half the screen, use crisp subtle dark gradients only near the top/bottom edges (`rgba(12, 18, 32, 0.72)` top, `rgba(12, 18, 32, 0.86)` bottom) with clean, rounded NRK-style controls and generous legibility.
 - **Seeker track:** `8px` pill bar (`border-radius: 999px`) with buffer bar, F1 Red played fill, crisp white playhead dot, shaded jump preview span, and optional **timeline event markers** (white vertical tick for Lights Out / Q1–Q3, amber bands for SC/VSC, red bands for Red Flags — controlled by `Settings.get('timelineMarkers')`).
-- **Clamped seek preview card:** Always clamped inside `.osd-track` so it never collides with the timing tower or screen edges. Shows jump time + jump delta (`+2:33`), lap/session info (flag-coloured for Yellow / SC / VSC / Red), and wall-clock time (`18:02:35`).
+- **Clamped seek preview card:** Always clamped inside `.osd-track` so it never collides with the timing tower or screen edges. Shows the jump time (no difference to the current time), lap/session info (flag-coloured for Yellow / SC / VSC / Red), and wall-clock time (`18:02:35`).
+- **Live, beside the seek bar:** white `Live` with a flat red dot (no glow); behind live a quiet slate `Watch live` button.
 - **Paused clarity:** When paused and the OSD hides, show a quiet rounded `PAUSED` status pill (with current lap or elapsed time) so a paused video never looks stalled.
 - **Timing tower:** Rounded `6px` panel, crisp hairline dividers, aligned with F1's broadcast tower, highlighting the currently-watched driver when on an onboard feed.
 - **Watch options drawer:** Clean solid `--overlay` drawer with a subtle `1px` left edge (no red vertical stripe), dark-lift white-frame focus rows, rounded pill setting chips, `Feeds` / `Onboards` separation, bottom scroll fade, and rounded-SVG keycap hints.

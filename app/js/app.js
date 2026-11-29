@@ -222,12 +222,26 @@
 
   function capitalise(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
 
-  /** "in 5 min", "in 1 h 52 min", "in 3 days". */
+  /** "In 5 min", "In 1 hour", "In 14 hours" (whole hours, rounded down), "In 3 days". */
   function until(ms) {
     var min = Math.max(1, Math.round((ms - Date.now()) / 60000));
-    if (min < 60) return 'in ' + min + ' min';
-    if (min < 48 * 60) return 'in ' + Math.floor(min / 60) + ' h' + (min % 60 ? ' ' + (min % 60) + ' min' : '');
-    return 'in ' + Math.round(min / 1440) + ' days';
+    if (min < 60) return 'In ' + min + ' min';
+    var h = Math.floor(min / 60);
+    if (min < 48 * 60) return 'In ' + h + (h === 1 ? ' hour' : ' hours');
+    return 'In ' + Math.round(min / 1440) + ' days';
+  }
+
+  /** A planned length in seconds: "45 min", "2 h", "1 h 10 min". */
+  function lengthText(sec) {
+    var min = Math.round((+sec || 0) / 60), h = Math.floor(min / 60);
+    if (!min) return '';
+    return h ? h + ' h' + (min % 60 ? ' ' + (min % 60) + ' min' : '') : min + ' min';
+  }
+
+  /** How far a broadcast is between its scheduled start and end, 0-100 (0 while F1 is on air before the start). */
+  function progressPct(ev) {
+    var end = ev.end || ev.start + 2 * 3600000;
+    return Math.max(0, Math.min(100, 100 * (Date.now() - ev.start) / Math.max(1, end - ev.start)));
   }
 
   /** F1's LIVE flag takes precedence over scheduled times: coverage can start before the session. */
@@ -923,9 +937,13 @@
     var c = { art: art, img: art.appendChild(el('div', 'side-img')), pv: art.appendChild(el('div', 'side-preview')),
       eyebrow: body.appendChild(el('div', 'side-eyebrow')), title: body.appendChild(el('div', 'side-title')),
       sub: body.appendChild(el('div', 'side-sub')), facts: body.appendChild(el('div', 'side-facts')),
-      badge: body.appendChild(el('span', 'side-badge hidden')),
-      note: body.appendChild(el('div', 'side-note')) };
+      note: body.appendChild(el('div', 'side-note')), foot: body.appendChild(el('div', 'side-foot')), card: card };
+    // The foot: the status pill and time left on the left, the series' logos on the right (never over the words).
+    c.badge = c.foot.appendChild(el('span', 'side-badge hidden'));
+    c.left = c.foot.appendChild(el('span', 'side-left'));
+    c.marks = c.foot.appendChild(el('div', 'card-marks'));
     card.appendChild(body);
+    c.bar = card.appendChild(el('div', 'side-progress hidden'));
     side.innerHTML = '';
     side.appendChild(card);
     side._card = c;
@@ -963,6 +981,100 @@
     c.badge.className = 'side-badge' + (badge && badge[1] ? ' ' + badge[1] : '') + (badge && badge[0] ? '' : ' hidden');
     c.note.textContent = note || '';
     c.facts.innerHTML = '';
+    c.left.textContent = '';
+    c.bar.classList.add('hidden');
+    c.marks.innerHTML = '';
+  }
+
+  /**
+   * A series' logo (bundled in img/), else a small pill with F1's short name (F1, F2, F3, F1A) if the picture can't
+   * load (or for a series without a bundled logo). cls sizes it: 'card' (the cards' lower right corner).
+   */
+  var SERIES_LOGOS = { F1: 'img/logo.png', F2: 'img/series/f2.svg', F3: 'img/series/f3.svg', F1A: 'img/series/f1a.svg',
+    PSC: 'img/series/psc.svg' };
+  function seriesLogo(code, cls) {
+    code = String(code || '').toUpperCase();
+    var pill = el('span', 'series-pill', code);
+    if (!SERIES_LOGOS[code]) return pill;
+    var img = document.createElement('img');
+    img.className = 'series-logo ' + cls + ' series-' + code.toLowerCase();
+    img.alt = code;
+    img.onerror = function () { if (img.parentNode) img.parentNode.replaceChild(pill, img); };
+    img.src = SERIES_LOGOS[code];
+    return img;
+  }
+
+  /** The series logos in a card's lower right corner (a weekend: every series racing there; a broadcast: its own). */
+  function cardMarks(target, codes) {
+    target.innerHTML = '';
+    (codes || []).forEach(function (code) { if (code) target.appendChild(seriesLogo(code, 'card')); });
+  }
+
+  /**
+   * Which support series race at each weekend ({ meetingKey: ['F2', 'F3'] }), kept in localStorage: F1 TV's search
+   * for the season (asked again after 6 hours), plus what an opened weekend's own schedule says.
+   */
+  var SERIES_STORE = 'f1tv.series', SERIES_FRESH_MS = 6 * 3600000;
+  function storedSeries() {
+    try { return JSON.parse(localStorage.getItem(SERIES_STORE)) || {}; } catch (e) { return {}; }
+  }
+  function saveSeries(st) { try { localStorage.setItem(SERIES_STORE, JSON.stringify(st)); } catch (e) { /* full: next time */ } }
+  function knownSeries(key) { var map = storedSeries().map || {}; return map[key] || null; }
+  /** The weekend's series for its card: F1 (every weekend), then the support series known for it. */
+  function weekendSeries(mt) { return ['F1'].concat(knownSeries(mt.key) || []); }
+  function refreshSeries(year) {
+    var st = storedSeries();
+    if (st.year === year && Date.now() - (st.at || 0) < SERIES_FRESH_MS) return Promise.resolve(false);
+    return F1Api.seriesOfMeetings(year).then(function (found) {
+      var map = st.year === year ? st.map || {} : {};
+      Object.keys(found).forEach(function (k) { map[k] = found[k]; });
+      saveSeries({ year: year, at: Date.now(), map: map });
+      return true;
+    }, function (e) { diag('schedule.series_failed', { status: e.status || null, error: e }); return false; });
+  }
+  /** A weekend's own schedule names its series: kept for Schedule's rows and card. */
+  function learnSeries(mt, events) {
+    if (!mt.key || !events.length) return;
+    var codes = [];
+    events.forEach(function (ev) { if (ev.seriesCode && ev.seriesCode !== 'F1' && codes.indexOf(ev.seriesCode) < 0) codes.push(ev.seriesCode); });
+    var st = storedSeries(), year = mt.start ? new Date(mt.start).getFullYear() : st.year;
+    if (st.year !== year) st = { year: year, at: 0, map: {} };
+    st.map = st.map || {};
+    st.map[mt.key] = codes;
+    saveSeries(st);
+  }
+
+  /** "Sun 29 Nov, 13:00–14:10 · 1 h 10 min" for a broadcast. */
+  function broadcastTime(ev) {
+    var end = ev.end ? '–' + hhmm(ev.end) : '';
+    var len = lengthText(ev.duration || (ev.end ? (ev.end - ev.start) / 1000 : 0));
+    return dayDate(ev.start) + ', ' + hhmm(ev.start) + end + (len ? ' · ' + len : '');
+  }
+
+  /** F1's own sessions (not shows) get the track's facts; the race also its laps. */
+  var F1_SESSION = /^(Practice \d|Qualifying|Sprint Qualifying|Sprint|Race)$/;
+
+  /**
+   * The highlighted broadcast in the weekend's side card: series and round, its name, the weekend and circuit, when
+   * and how long, and how it stands (live: time left and a bar of how far it is).
+   */
+  function broadcastSide(mt, ev) {
+    var c = sideCard(), st = status(ev);
+    c.card.classList.add('steady');
+    var eyebrow = [ev.round || mt.round ? 'Round ' + (ev.round || mt.round) : '', mt.country || ''].filter(Boolean).join(' · ');
+    var where = ev.circuit || (mt.circuit ? mt.circuit + (mt.near && mt.near !== mt.circuit && mt.near !== mt.country ? ', near ' + mt.near : '') : '');
+    var badge = st === 'live' ? ['LIVE', 'live'] : st === 'upcoming' ? [until(ev.start), ''] : null;
+    sideText(c, eyebrow, ev.title, [mt.name || ev.meeting, where].filter(Boolean).join(' · '), badge, ev.desc);
+    cardMarks(c.marks, [ev.seriesCode]);
+    var f1 = /^(F1|FORMULA 1)$/i.test(ev.seriesCode || ev.series) && F1_SESSION.test(ev.title);
+    sideFacts(c, [['', broadcastTime(ev)], ['Race laps', f1 && ev.title === 'Race' ? mt.laps : ''],
+      ['Track length', f1 && mt.trackKm ? mt.trackKm + ' km' : '']]);
+    if (st === 'live') {
+      var end = ev.end || ev.start + 2 * 3600000, left = Math.round((end - Date.now()) / 60000);
+      if (left > 0 && Date.now() >= ev.start) c.left.textContent = (left < 60 ? left + ' min' : lengthText(left * 60)) + ' left';
+      c.bar.style.width = progressPct(ev) + '%';
+      c.bar.classList.remove('hidden');
+    }
   }
 
   /** A small flag image before an element's words (a country's weekend); it goes away if the picture can't load. */
@@ -1055,9 +1167,9 @@
       if (row.delta) e.appendChild(el('div', 'row-delta', row.delta));
       if (row.badge) e.appendChild(el('div', 'badge ' + (row.badgeCls || ''), row.badge));
       if (row.pct != null) {
-        var progress = el('div', 'row-progress');
+        var progress = el('div', 'row-progress' + (row.barCls ? ' ' + row.barCls : ''));
         progress.style.width = Math.max(0, Math.min(100, row.pct)) + '%';
-        progress.style.background = row.colour || '#8e90a0';
+        if (!row.barCls) progress.style.background = row.colour || '#8e90a0';
         e.appendChild(progress);
       }
       inner.appendChild(e);
@@ -1141,8 +1253,9 @@
         what: mt.country || mt.name,
         flag: F1Api.flagUrl(mt.countryKey),
         sub: mt.name + (dated ? ' · ' + dateRange(mt.start, mt.end) : ''),
-        badge: !dated ? '' : current ? 'This weekend' : past ? 'Replays' : until(mt.start).replace(/^in /, ''),
-        badgeCls: current ? 'on' : '',   // highlighted, not red: red means a broadcast is live
+        // Past weekends get no pill: the dimmed row says it.
+        badge: !dated || past ? '' : current ? 'This weekend' : until(mt.start),
+        badgeCls: 'status' + (current ? ' on' : ''),   // highlighted, not red: red means a broadcast is live
         past: past,
         mt: mt,
         run: function (idx) {
@@ -1151,15 +1264,23 @@
         }
       });
     });
-    var sub = rows.length ? seasonLabel() : 'No race weekends listed yet';
+    var sub = rows.length ? seasonLabel() : 'No race weekends listed yet', focused = null;
     renderList({ title: 'Schedule', sub: sub, rows: rows, tab: 'schedule', side: function (row) {
+      focused = row;
       if (row && row.mt) meetingSide(row.mt, row.badge ? [row.badge, row.badgeCls] : null);
     } }, focusIndex != null ? focusIndex : focus < 0 ? rows.length - 1 : focus);
+    // Which series race at each weekend comes from F1 TV's search (kept 6 h): the card shows them once known.
+    var year = ordered.length && ordered[0].start ? new Date(ordered[ordered.length - 1].start || ordered[0].start).getFullYear() : 0;
+    var serial = listSerial;
+    if (year) refreshSeries(year).then(function (changed) {
+      if (changed && serial === listSerial && focused && focused.mt) meetingSide(focused.mt, focused.badge ? [focused.badge, focused.badgeCls] : null);
+    });
   }
 
   /** A race weekend in the side card: its artwork, round, country, name and dates, and how it stands. */
   function meetingSide(mt, badge, note) {
     var c = sideCard();
+    c.card.classList.add('steady');   // one height while scrolling through weekends and broadcasts
     sideImage(c, F1Api.imageUrl(mt.pictureUrl, 960, 540));
     sideText(c, mt.test ? 'Testing' : mt.round ? 'Round ' + mt.round : seasonLabel(), mt.country || mt.name,
       mt.officialName || mt.name, badge, note);
@@ -1168,6 +1289,7 @@
     var near = mt.near && mt.near !== mt.circuit && mt.near !== mt.country ? ', near ' + mt.near : '';
     sideFacts(c, [['', mt.start ? dateRange(mt.start, mt.end) : ''], ['Place', mt.circuit ? mt.circuit + near : ''],
       ['Track length', mt.trackKm ? mt.trackKm + ' km' : ''], ['Race laps', mt.laps]]);
+    cardMarks(c.marks, weekendSeries(mt));
   }
 
   /** How a weekend stands: [badge text, class], as the calendar shows it. */
@@ -1175,7 +1297,7 @@
     if (!mt.start) return null;
     var now = Date.now(), endDay = (mt.end || mt.start) + 86400000;
     if (mt.start <= now && now < endDay) return ['This weekend', 'on'];
-    return endDay <= now ? ['Replays', ''] : [until(mt.start).replace(/^in /, ''), ''];
+    return endDay <= now ? null : [until(mt.start), ''];
   }
 
   function openWeekend(mt) {
@@ -1186,8 +1308,18 @@
     var seq = navSeq;
     F1Api.pageByUri(mt.uri).then(function (containers) {
       if (seq !== navSeq) return;
-      showWeekend(mt, F1Api.scheduleFrom(containers));
+      var sched = F1Api.scheduleFrom(containers);
+      if (sched) learnSeries(mt, sched.events);
+      showWeekend(mt, sched);
     }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load: ' + e.message; });
+  }
+
+  /** A weekend list row's pill and live bar, as the broadcast stands now (drawn and redrawn by the weekend ticker). */
+  function weekendBadge(ev) {
+    var st = status(ev);
+    // Past broadcasts get no pill: the dimmed row says it.
+    return { st: st, badge: st === 'live' ? 'LIVE' : st === 'upcoming' ? until(ev.start) : '',
+      badgeCls: 'status' + (st === 'live' ? ' live' : ''), pct: st === 'live' ? progressPct(ev) : null };
   }
 
   /** A weekend's broadcasts. Built each time it is shown, so BACK to it shows the badges as they are now. */
@@ -1196,16 +1328,17 @@
       events.forEach(function (ev) {
         var d = dayDate(ev.start);
         if (d !== lastDay) { rows.push({ day: d }); lastDay = d; }
-        var st = status(ev);
-        if (focus < 0 && st !== 'done') focus = count;
+        var b = weekendBadge(ev);
+        if (focus < 0 && b.st !== 'done') focus = count;
         count++;
         rows.push({
           when: hhmm(ev.start),
           what: ev.title,
           sub: ev.series,
-          badge: st === 'live' ? 'LIVE' : st === 'upcoming' ? until(ev.start) : 'Replay',
-          badgeCls: st === 'live' ? 'live pulse' : '',
-          past: st === 'done',
+          badge: b.badge,
+          badgeCls: b.badgeCls,
+          pct: b.pct, barCls: 'live-bar',
+          past: b.st === 'done',
           ev: ev,
           run: function (idx) {
             openFeeds(ev.contentId, scheduleTile(ev), function () { showWeekend(mt, sched, idx); });
@@ -1219,17 +1352,78 @@
         currentPage = { title: mt.country || mt.name, load: function () { return F1Api.pageByUri(mt.uri); } };
         renderPage(currentPage);
       } });
-      var live = events.filter(function (ev) { return status(ev) === 'live'; }).length;
-      var summary = events.length ? events.length + (events.length === 1 ? ' broadcast' : ' broadcasts') + (live ? ' · ' + live + ' live now' : '') : '';
+      var focused = null;
       var spec = { title: mt.country || mt.name, flag: F1Api.flagUrl(mt.countryKey), sub: mt.name, rows: rows,
         side: function (row) {
+          focused = row;
+          if (row && row.ev) {
+            broadcastSide(mt, row.ev);
+            // The highlighted broadcast's own picture (blurred in spoiler-free mode, as its tile is); else the weekend's.
+            var t = row.ev.pictureUrl ? scheduleTile(row.ev) : null;
+            if (t) sideImage(sideCard(), artUrl(t, 960, 540), !spoilerSafe(t));
+            return;
+          }
+          var live = events.filter(function (ev) { return status(ev) === 'live'; }).length;
+          var summary = events.length ? events.length + (events.length === 1 ? ' broadcast' : ' broadcasts') + (live ? ' · ' + live + ' live now' : '') : '';
           meetingSide(mt, live ? ['LIVE', 'live'] : meetingStatus(mt), summary);
-          // The highlighted broadcast's own picture (blurred in spoiler-free mode, as its tile is); else the weekend's.
-          var t = row && row.ev && row.ev.pictureUrl ? scheduleTile(row.ev) : null;
-          if (t) sideImage(sideCard(), artUrl(t, 960, 540), !spoilerSafe(t));
         } };
       if (!events.length) spec.sub = 'No broadcast schedule published yet';
       renderList(spec, focusIndex != null ? focusIndex : focus < 0 ? 0 : focus);
+      weekendTicker(mt, sched, function () { return focused; });
+  }
+
+  /**
+   * While a weekend list shows: every 30 s its pills, live bars and the card follow the clock, and around a broadcast's
+   * start (20 min before, or while one is live) F1's schedule is asked again, since only F1 says when one is on air
+   * (F2 Feature Race, Qatar 2026: on air 14 min before its scheduled start)
+   * (the page isn't rate-limited; play requests are, and none is made here).
+   */
+  var weekendTimer = null;
+  function weekendTicker(mt, sched, focusedRow) {
+    clearInterval(weekendTimer);
+    var serial = listSerial, ticks = 0;
+    weekendTimer = setInterval(function () {
+      if (serial !== listSerial || screen !== 'list') { clearInterval(weekendTimer); weekendTimer = null; return; }
+      ticks++;
+      var soon = sched && sched.events.some(function (ev) {
+        var st = status(ev);
+        return st === 'live' || (st === 'upcoming' && ev.start - Date.now() < 20 * 60000);
+      });
+      if (soon && ticks % 2 === 0) {
+        F1Api.pageByUri(mt.uri).then(function (containers) {
+          var fresh = F1Api.scheduleFrom(containers), byId = {};
+          if (!fresh || serial !== listSerial) return;
+          fresh.events.forEach(function (ev) { byId[ev.contentId] = ev; });
+          // Same events, F1's newer word on each: the rows keep their objects (and the focus stays put).
+          sched.events.forEach(function (ev) {
+            var f = byId[ev.contentId];
+            if (f) { ev.subtype = f.subtype; ev.start = f.start; ev.end = f.end; }
+          });
+          redrawWeekendRows(mt, focusedRow());
+        }).catch(function () { /* the next tick asks again */ });
+      }
+      redrawWeekendRows(mt, focusedRow());
+    }, 30000);
+  }
+
+  function redrawWeekendRows(mt, focused) {
+    var kids = $('list-inner').children;
+    for (var i = 0; i < kids.length; i++) {
+      var e = kids[i], row = e._row;
+      if (!row || !row.ev) continue;
+      var b = weekendBadge(row.ev), badge = e.querySelector('.badge'), bar = e.querySelector('.row-progress');
+      e.classList.toggle('past', b.st === 'done');
+      if (b.badge) {
+        if (!badge) badge = e.insertBefore(el('div', 'badge'), bar);
+        badge.className = 'badge ' + b.badgeCls;
+        badge.textContent = b.badge;
+      } else if (badge) e.removeChild(badge);
+      if (b.pct != null) {
+        if (!bar) bar = e.appendChild(el('div', 'row-progress live-bar'));
+        bar.style.width = b.pct + '%';
+      } else if (bar) e.removeChild(bar);
+    }
+    if (focused && focused.ev) broadcastSide(mt, focused.ev);
   }
 
   // standings and driver pages
@@ -2136,6 +2330,7 @@
     $('feeds-list').style.transform = '';
     $('feeds-wrap').classList.remove('scrolled');
     $('feeds-hint').classList.add('hidden');
+    $('screen-feeds').classList.remove('waiting');
     var hero = artUrl(tile, 1920, 1080);
     $('feeds-hero').style.backgroundImage = hero ? 'url("' + hero + '")' : '';
     $('feeds-hero').classList.toggle('spoiler', !spoilerSafe(tile));
@@ -2169,6 +2364,8 @@
       Timing.stop();
       timingState = null;
       feedsCtx.subtype = m.contentSubtype;
+      // A weekend's broadcasts name their series in the player ("FORMULA 2 – Feature Race"); other videos don't.
+      feedsCtx.series = emf.MeetingKey ? emf.Series || (ev && ev.series) || '' : '';
       // The race weekend for the line under the title in the player, such as "United States Grand Prix 2026".
       var weekend = emf.Meeting_Name || emf.Global_Meeting_Name;
       feedsCtx.event = weekend ? weekend + ' ' + (m.year || new Date(+emf.sessionStartDate || Date.now()).getFullYear()) : '';
@@ -2242,11 +2439,68 @@
         resumeReady.then(function () { if (feedsCtx === ctx && screen === 'feeds') chooseStart(0); });
       }
     }).catch(function (e) {
-      if (seq === navSeq) $('feeds-sub').textContent = 'Could not load: ' + e.message;
+      if (seq !== navSeq) return;
+      if (F1Api.preLive(e) && tile.event) return waitForAir(contentId, tile, auto);
+      diag('feeds.load_failed', { contentId: contentId, status: e.status || null, error: e });
+      // Only words written for the viewer (F1's own refusal) are shown; the cause goes to the diagnostics.
+      $('feeds-sub').textContent = F1Api.preLive(e) ? 'Not on air yet.'
+        : e.forViewer ? e.message : 'This video could not be loaded. Try again in a moment.';
     });
   }
 
+  /**
+   * A broadcast opened before F1 has put it on air: its artwork across the screen, a card with what it is and a clock
+   * to the scheduled start. F1 is asked again (every minute, every 15 s from 20 min before) and the broadcast opens as
+   * soon as F1 has it on air, early or late, not when the clock runs out. Video details aren't rate-limited; the play
+   * request only comes once it is on air.
+   */
+  function waitForAir(contentId, tile, auto) {
+    var ev = tile.event, seq = navSeq, scr = $('screen-feeds'), clockTimer = null, pollTimer = null;
+    scr.classList.add('waiting');
+    $('wait-eyebrow').textContent = ev.round ? 'Round ' + ev.round : '';
+    cardMarks($('wait-marks'), [ev.seriesCode]);
+    $('wait-title').textContent = ev.title || tile.title;
+    $('wait-sub').textContent = [ev.meeting, ev.circuit].filter(Boolean).join(' · ');
+    $('wait-time').textContent = broadcastTime(ev);
+    function gone() { return seq !== navSeq; }
+    function stop() { clearInterval(clockTimer); clearTimeout(pollTimer); }
+    function tick() {
+      if (gone()) return stop();
+      var left = ev.start - Date.now();
+      $('wait-clock').textContent = left > 3600000 ? until(ev.start) : left > 0 ? fmtTime(Math.ceil(left / 1000)) : 'Starting soon';
+      $('wait-label').textContent = left > 0 ? 'until the scheduled start' : 'It opens as soon as F1 puts it on air';
+    }
+    function poll() {
+      if (gone()) return stop();
+      var left = ev.start - Date.now();
+      pollTimer = setTimeout(function () {
+        if (gone()) return stop();
+        F1Api.video(contentId).then(function () {
+          if (gone()) return stop();
+          stop();
+          diag('feeds.on_air', { contentId: contentId, early: Math.round((ev.start - Date.now()) / 1000) });
+          // The feeds page takes over; BACK still leads where it did.
+          openFeeds(contentId, tile, backStack.pop(), auto);
+        }, function (e) {
+          if (!F1Api.preLive(e)) diag('feeds.wait_failed', { contentId: contentId, status: e.status || null, error: e });
+          poll();
+        });
+      }, left > 20 * 60000 ? 60000 : 15000);
+    }
+    tick();
+    clockTimer = setInterval(tick, 1000);
+    poll();
+  }
+
   function isOnboard(f) { return !!(f && (f.onboard || f.num)); }
+
+  /** The player's title: the series before a weekend broadcast's name, unless the name already says it ("F2 …"). */
+  function playerTitle(ctx) {
+    var title = ctx.title || '', series = String(ctx.series || '');
+    var code = { 'FORMULA 1': 'F1', 'FORMULA 2': 'F2', 'FORMULA 3': 'F3', 'F1 ACADEMY': 'F1A', PORSCHE: 'PSC' }[series.toUpperCase()];
+    if (!series || new RegExp('^(' + series + (code ? '|' + code : '') + ')\\b', 'i').test(title)) return title;
+    return series + ' – ' + title;
+  }
 
   /** Driver's racing number in the team colour (empty slot for non-driver feeds). */
   function feedNumber(f) {
@@ -3335,7 +3589,7 @@
       feedsCtx.index = i;   // only now: a failed session check leaves the current feed as it is
       show('player');
       scrub = null;
-      $('osd-title').textContent = feedsCtx.title;
+      $('osd-title').textContent = playerTitle(feedsCtx);
       $('osd-event').textContent = feedsCtx.event;
       $('osd-feed').textContent = feedLabel();
       if (from) {
@@ -3951,8 +4205,6 @@
       preview.classList.remove('hidden');
       bubble.innerHTML = '';
       bubble.appendChild(el('div', 'bubble-main', lbl.main));   // first: the time the jump goes to
-      var by = Math.round(shown.pos - pos);
-      if (scrub && Math.abs(by) >= 1) bubble.appendChild(el('div', 'bubble-delta', (by > 0 ? '+' : '−') + fmtTime(Math.abs(by))));
       if (shown.info) bubble.appendChild(el('div', 'bubble-info' + flagClass(shown.info), shown.info));
       if (lbl.clock) bubble.appendChild(el('div', 'bubble-clock', lbl.clock));
       marker.classList.remove('hidden');
@@ -5232,6 +5484,74 @@
     subtitleTimer = setTimeout(hide, Math.max(1500, s.ms) + 300);
   }
 
+  // long OK on a video: its menu (My List)
+
+  var LONG_PRESS_MS = 600;
+  var keyupSeen = false;   // long presses only once the remote has reported a key release (else OK acts at once)
+  var okHeld = null;       // { video, long, last, timer } while OK is down on a video
+
+  /** The video under the focus that a long OK acts on (a page's tile, a weekend's broadcast): { contentId, title, el }. */
+  function heldVideo() {
+    if ((screen !== 'browse' && screen !== 'list') || inNav() || !grid) return null;
+    var cur = grid.current(), t = cur && cur._tile, row = cur && cur._row;
+    if (t && t.contentId) return { contentId: t.contentId, title: t.title, el: cur };
+    if (row && row.ev && row.ev.contentId) return { contentId: row.ev.contentId, title: row.ev.title, el: cur };
+    return null;
+  }
+
+  /** OK pressed: on a video it waits for the release (short: as always) or LONG_PRESS_MS (the menu). */
+  function okDown(e) {
+    var now = Date.now();
+    if (okHeld) {
+      if (now - okHeld.last < 400) { okHeld.last = now; e.preventDefault(); return true; }   // the remote's repeats
+      clearTimeout(okHeld.timer);   // a new press: the last release never came
+      okHeld = null;
+    }
+    var v = keyupSeen && !dialog && heldVideo();
+    if (!v) return false;
+    e.preventDefault();
+    var held = okHeld = { video: v, long: false, last: now };
+    held.timer = setTimeout(function () {
+      if (okHeld !== held) return;
+      held.long = true;
+      videoMenu(v);
+    }, LONG_PRESS_MS);
+    return true;
+  }
+
+  function onKeyUp(e) {
+    keyupSeen = true;
+    if (!okHeld || Keys.normalize(e) !== K.ENTER) return;
+    var held = okHeld;
+    okHeld = null;
+    clearTimeout(held.timer);
+    // A short press does what OK always did, on the same element.
+    if (!held.long && !dialog && grid && grid.current() === held.video.el) grid.handle(K.ENTER);
+  }
+
+  /** The video's menu: add it to My List, or take it off (as F1 TV says it stands now). */
+  function videoMenu(v) {
+    var seq = navSeq;
+    F1Api.inMyList(v.contentId).catch(function (e) {
+      diag('mylist.state_failed', { contentId: v.contentId, status: e.status || null, error: e });
+      return false;   // unknown: offer to add (adding twice changes nothing)
+    }).then(function (inList) {
+      if (seq !== navSeq || dialog) return null;
+      return ask(v.title, '', [{ label: inList ? 'Remove from My List' : 'Add to My List', value: inList ? 'remove' : 'add' },
+        { label: 'Cancel', value: null }]);
+    }).then(function (choice) {
+      if (!choice) return;
+      F1Api.setMyList(v.contentId, choice === 'add').then(function () {
+        toast(choice === 'add' ? 'Added to My List' : 'Removed from My List', 2500);
+        // The My List page shows the change at once.
+        if (screen === 'browse' && currentPage && /^my list$/i.test(currentPage.title || '')) renderPage(currentPage);
+      }, function (e) {
+        diag('mylist.change_failed', { contentId: v.contentId, status: e.status || null, error: e });
+        toast(e.forViewer ? e.message : 'My List could not be changed. Try again in a moment.', 4000);
+      });
+    });
+  }
+
   // keys
 
   function onKey(e) {
@@ -5239,6 +5559,8 @@
     if (applyingUpdate) { e.preventDefault(); return; }
     var key = Keys.normalize(e);
     noteArrow(key, !!e.repeat);
+    // OK held on a video: its repeats never reach a dialog or a list (the menu opens on its own).
+    if (key === K.ENTER && okDown(e)) return;
     if (dialog) {
       e.preventDefault();
       if (key === K.BACK) return dialog.close(null);
@@ -5312,6 +5634,7 @@
     setHints($('chart-hint'), [['lr', 'Round'], ['ud', 'Drivers / constructors'], ['back', 'Back']]);
     Keys.register();
     document.addEventListener('keydown', onKey);
+    document.addEventListener('keyup', onKeyUp);
     document.addEventListener('visibilitychange', applyDownloadedUpdate);
     document.addEventListener('visibilitychange', onVisibility);
     setInterval(applyDownloadedUpdate, 1000);

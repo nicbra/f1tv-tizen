@@ -188,7 +188,39 @@ var F1Api = (function () {
     var l = loc();
     var url = [BASE, '2.0', loginStatus(), LANG, PAGE_PLATFORM, 'ALL/PAGE', pageId, l.entitlement, l.groupId].join('/');
     return http(url, { headers: authHeaders(), op: 'content_list' }).then(function (data) {
-      return (data && data.resultObj && data.resultObj.containers) || [];
+      return fillPersonal((data && data.resultObj && data.resultObj.containers) || []);
+    });
+  }
+
+  /** F1's short series names (its uiSeries) for its long ones. */
+  var SERIES_CODES = { 'FORMULA 1': 'F1', 'FORMULA 2': 'F2', 'FORMULA 3': 'F3', 'F1 ACADEMY': 'F1A', PORSCHE: 'PSC' };
+  function seriesCode(name, ui) { return ui || SERIES_CODES[String(name || '').trim().toUpperCase()] || ''; }
+
+  /**
+   * Which support series race at each weekend of a season: { meetingKey: ['F2', 'F3'] }. From F1 TV's search (as its
+   * website searches), one request per series, filtered to the season's weekend sessions: only weekends whose
+   * sessions F1 has published (a weekend page tells the rest when it is opened). F1 itself races at every weekend.
+   */
+  var SUPPORT_SERIES = ['FORMULA 2', 'FORMULA 3', 'F1 ACADEMY', 'PORSCHE'];   // PORSCHE: the Porsche Supercup
+  function seriesOfMeetings(year) {
+    var l = loc();
+    return Promise.all(SUPPORT_SERIES.map(function (name) {
+      var url = [BASE, '2.0', loginStatus(), LANG, PAGE_PLATFORM, 'ALL/PAGE/SEARCH/VOD', l.entitlement, l.groupId].join('/') +
+        '?filter_Series=' + encodeURIComponent(name) + '&filter_year=' + encodeURIComponent(year) +
+        '&filter_videoType=meetingSession&maxResults=1000';
+      return http(url, { headers: authHeaders(), op: 'content_list' }).then(function (data) {
+        var keys = [];
+        ((data && data.resultObj && data.resultObj.containers) || []).forEach(function (c) {
+          var m = c.metadata || {}, e = m.emfAttributes || {};
+          if (!e.MeetingKey || (m.year && String(m.year) !== String(year)) || keys.indexOf(e.MeetingKey) >= 0) return;
+          keys.push(e.MeetingKey);
+        });
+        return { code: SERIES_CODES[name], keys: keys };
+      });
+    })).then(function (all) {
+      var out = {};
+      all.forEach(function (s) { s.keys.forEach(function (k) { (out[k] = out[k] || []).push(s.code); }); });
+      return out;
     });
   }
 
@@ -196,7 +228,7 @@ var F1Api = (function () {
   function pageByUri(uri) {
     var url = uri.indexOf('http') === 0 ? uri : BASE + uri;
     return http(url, { headers: authHeaders(), op: 'content_list' }).then(function (data) {
-      return (data && data.resultObj && data.resultObj.containers) || [];
+      return fillPersonal((data && data.resultObj && data.resultObj.containers) || []);
     });
   }
 
@@ -205,9 +237,18 @@ var F1Api = (function () {
     var url = [BASE, state.videoApi, loginStatus(), LANG, PAGE_PLATFORM, 'ALL/CONTENT/VIDEO', contentId, l.entitlement, l.groupId].join('/');
     return http(url, { headers: authHeaders(), op: 'content_detail' }).then(function (data) {
       var c = data && data.resultObj && data.resultObj.containers;
-      if (!c || !c.length) throw viewerError('Video not found');
+      if (!c || !c.length) { var e = viewerError('Video not found'); e.data = data; throw e; }
       return c[0];
     });
+  }
+
+  /**
+   * A video asked for before F1 puts it on air: F1 answers "Content is of type Pre-Live / Unavailable" (ACN_3001, HTTP
+   * 404 or a KO answer) until the broadcast starts, which can be some minutes before the session's scheduled time.
+   */
+  function preLive(e) {
+    var d = e && e.data;
+    return !!d && (d.errorDescription === 'ACN_3001' || /pre-live/i.test(String(d.message || '')));
   }
 
   function playOn(platform, contentId, channelId, deviceInfo) {
@@ -586,7 +627,7 @@ var F1Api = (function () {
 
   /**
    * The broadcast schedule of a race weekend, from a page's interactive_schedule container:
-   * [{ contentId, title, series, start, end, pictureUrl, meeting }] sorted by start time.
+   * [{ contentId, title, series, seriesCode, round, circuit, duration, start, end, pictureUrl, meeting }] sorted by start time.
    */
   /** F1's description of an item, unless it only repeats the title ("Practice 2" described as "Practice 2"). */
   function describe(m, title) {
@@ -608,6 +649,10 @@ var F1Api = (function () {
         title: m.titleBrief || m.title || '',
         desc: describe(m, m.titleBrief || m.title),
         series: e.Series || m.uiSeries || '',
+        seriesCode: seriesCode(e.Series, m.uiSeries),   // F1, F2, F3, F1A: picks the series' logo
+        round: e.Meeting_Number || '',
+        circuit: e.Circuit_Official_Name || e.Circuit_Short_Name || '',
+        duration: +m.duration || 0,        // seconds, F1's planned length
         start: toMs(e.sessionStartDate) || m.contractStartDate || null,
         end: toMs(e.sessionEndDate) || toMs(e.sessionEndTime),
         pictureUrl: m.pictureUrl,
@@ -847,9 +892,12 @@ var F1Api = (function () {
     return /\.m3u8(\?|$)/.test(url) ? hlsInfo(url) : dashInfo(url);
   }
 
-  /** Saved resume position (seconds) for a video, shared with F1 TV's other apps; 0 if none. */
-  function resumePosition(contentId, duration) {
-    if (!state.entitlement) return Promise.resolve(0);
+  /**
+   * The viewer's own facts for a video from F1 TV (shared with its other apps): { resume: { playHeadPosition },
+   * selections: { myList: { selected } } }, or null.
+   */
+  function userSelections(contentId, duration) {
+    if (!state.entitlement) return Promise.resolve(null);
     var l = loc();
     var url = [BASE, '2.0', 'R', LANG, PAGE_PLATFORM, 'ALL/CONTENT/USERSELECTIONS', l.entitlement, l.groupId].join('/');
     var body = {};
@@ -861,7 +909,51 @@ var F1Api = (function () {
       op: 'resume_position'
     }).then(function (data) {
       var r = data && data.resultObj && data.resultObj[contentId];
-      return (r && r.user && r.user.resume && r.user.resume.playHeadPosition) || 0;
+      return (r && r.user) || null;
+    });
+  }
+
+  /** Whether a video is in the viewer's My List (as F1 TV's website reads it). */
+  function inMyList(contentId) {
+    return userSelections(contentId, 0).then(function (u) {
+      return !!(u && u.selections && u.selections.myList && u.selections.myList.selected);
+    });
+  }
+
+  /** Adds a video to the viewer's My List (on) or takes it off, as F1 TV's website does (PUT / DELETE). */
+  function setMyList(contentId, on) {
+    if (!state.ascendon || !state.entitlement) return Promise.reject(viewerError('Sign in to use My List.'));
+    var url = [BASE, '1.0', 'R', LANG, PAGE_PLATFORM, 'ALL/USERS/LISTS/MYLIST'].join('/');
+    return http(url, {
+      method: on ? 'PUT' : 'DELETE',
+      headers: { ascendontoken: state.ascendon, entitlementtoken: state.entitlement, 'content-type': 'application/json', 'x-f1-device-info': DEVICE_INFO },
+      body: JSON.stringify({ contentId: +contentId }),
+      op: 'my_list'
+    }).then(function (data) {
+      if (data && data.resultCode && data.resultCode !== 'OK') throw new Error('My List: ' + (data.message || data.resultCode));
+      return true;
+    });
+  }
+
+  /**
+   * A page's personalised rails (My List): F1 leaves them empty in the page and names where the viewer's own items
+   * are (retrieveItems.uri, handling 'personalised'); they are asked for here, signed in only.
+   */
+  function fillPersonal(containers) {
+    if (!state.ascendon) return Promise.resolve(containers);
+    return Promise.all(containers.map(function (c) {
+      var ri = c.retrieveItems;
+      if (!ri || ri.handling !== 'personalised' || !/\/CONTENT\/USERSELECTIONS\/MYLIST\//.test(ri.uri || '')) return null;
+      return http(BASE + ri.uri, { headers: authHeaders(), op: 'content_list' }).then(function (data) {
+        ri.resultObj = { containers: (data && data.resultObj && data.resultObj.containers) || [] };
+      }, function () { /* the rail stays empty */ });
+    })).then(function () { return containers; });
+  }
+
+  /** Saved resume position (seconds) for a video, shared with F1 TV's other apps; 0 if none. */
+  function resumePosition(contentId, duration) {
+    return userSelections(contentId, duration).then(function (u) {
+      return (u && u.resume && u.resume.playHeadPosition) || 0;
     }).catch(function () { return 0; });
   }
 
@@ -900,6 +992,11 @@ var F1Api = (function () {
     logout: logout,
     page: page,
     pageByUri: pageByUri,
+    preLive: preLive,
+    inMyList: inMyList,
+    setMyList: setMyList,
+    seriesCode: seriesCode,
+    seriesOfMeetings: seriesOfMeetings,
     video: video,
     play: play,
     menu: menu,
