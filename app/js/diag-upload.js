@@ -840,6 +840,36 @@ var DiagUpload = (function () {
     } catch (err) { /* never in the way */ }
   }
 
+  /*
+   * The app's stream helper never answered at this start (js/proxy.js diagnose): what each way of starting it said, how
+   * 127.0.0.1 failed, whether it answers on the TV's own address and whether its process runs. Once per run; only the
+   * fixed values below go out (the log server's helper.unreachable.v1 schema).
+   */
+  var HELPER_FIELDS = {
+    launch: ['ok', 'refused', 'no_answer', 'unavailable', 'not_tried'],
+    launch_error: null, wrt_service: ['started', 'pending', 'start_failed', 'no_api', 'not_tried'],
+    wrt_exports: ['startService', 'Service', 'both', 'none'], wrt_error: null,
+    loopback: ['answered', 'not_ready', 'other_answer', 'refused', 'timeout'], helper_setup: ['failed'],
+    lan: ['answered', 'other_answer', 'refused', 'timeout', 'no_address'], running: ['yes', 'no', 'unknown']
+  };
+  var HELPER_ERRORS = ['NotFoundError', 'SecurityError', 'InvalidValuesError', 'TypeMismatchError', 'UnknownError',
+    'ServiceNotAvailableError', 'NotSupportedError', 'AbortError', 'TypeError', 'ReferenceError', 'SyntaxError', 'other'];
+  var helperSent = false;
+  function helperUnreachable(seen) {
+    try {
+      if (helperSent || !seen) return;
+      var f = {};
+      Object.keys(HELPER_FIELDS).forEach(function (k) {
+        var allowed = HELPER_FIELDS[k] || HELPER_ERRORS;
+        if (seen[k] != null && allowed.indexOf(seen[k]) >= 0) f[k] = seen[k];
+      });
+      if (!f.launch || !f.wrt_service || !f.loopback || !f.lan || !f.running) return;
+      if (seen.waited_ms >= 0 && seen.waited_ms <= 120000) f.waited_ms = Math.round(seen.waited_ms);
+      helperSent = true;
+      event('helper.unreachable', f, 'warn');
+    } catch (err) { /* never in the way */ }
+  }
+
   var SOURCES = VOCAB.sources, CATEGORIES = VOCAB.categories;
   var jsSeen = {};
 
@@ -969,7 +999,7 @@ var DiagUpload = (function () {
 
   return {
     event: event, attemptId: attemptId, mode: mode, apiFailed: apiFailed, tier: tier, currentTier: currentTier, account: account,
-    available: function () { return !!BASE; }, caps: caps, started: started, launcherFailed: launcherFailed, jsError: jsError, enabled: enabled, setEnabled: setEnabled,
+    available: function () { return !!BASE; }, caps: caps, started: started, launcherFailed: launcherFailed, helperUnreachable: helperUnreachable, jsError: jsError, enabled: enabled, setEnabled: setEnabled,
     deleteMyData: deleteMyData, deletionPending: deletionPending, stopped: function () { return !!state.stopped; },
     report: report, lastReference: function () { return state.lastReference || null; }, categories: REPORT_CATEGORIES, id: id,
     quiet: quiet, covers: covers, flush: flush, hasData: hasData, explanation: EXPLANATION, vocab: VOCAB, unit: unit,

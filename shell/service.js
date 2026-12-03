@@ -4,7 +4,7 @@ var fs = require('fs'), path = require('path'), http = require('http');
 var config = require('./config'), build = require('../launcher-build'), common = require('./common');
 var builtin = require('./builtin.json'), root = path.dirname(__dirname);
 var server = null, delegate = null, active = null, activeDir = null, updater = null, starting = false, waiting = [], apiFolders = [], failed = {}, pageSeen = false;
-var errors = { count: 0, last: [] }, guarded = false;
+var errors = { count: 0, last: [] }, guarded = false, initError = null;
 /*
  * Diagnostics only. Escaped exceptions never count against a version: one can't tell which version's callback threw
  * (an old one's may still run after a switch) or whether bad upstream data caused it, and the updater survives them,
@@ -151,7 +151,9 @@ function handle(req, res) {
   (parts[1] || '').split('&').forEach(function (s) { var p = s.split('='); try { query[decodeURIComponent(p[0])] = decodeURIComponent(p[1] || ''); } catch (e) { /* bad query */ } });
   if (req.method === 'OPTIONS') return answer(res, 204, '');
   try {
-    if (route === '/ping') return answer(res, 200, { ok: !!delegate, version: active, shellLevel: config.SHELL_LEVEL });
+    if (route === '/ping') return answer(res, 200, { ok: !!delegate, version: active, shellLevel: config.SHELL_LEVEL, error: initError });
+    // The updater could not be set up (initError): the page starts its built-in copy, which needs none of this.
+    if (!updater && route.indexOf('/launcher/') === 0) return answer(res, 503, { error: 'Launcher unavailable: ' + initError });
     if (route === '/launcher/info') {
       // An ordinary new page start retries transient service failures. A rollback reload keeps them excluded.
       if (query.start === '1') {
@@ -223,6 +225,40 @@ function handle(req, res) {
     try { if (res.headersSent) res.destroy(); else answer(res, 500, { error: String(e.message) }); } catch (ignored) { /* gone */ }
   }
 }
+/*
+ * A second listener, on every address of the TV, that answers GET /ping only, and only to the TV itself (the peer is
+ * loopback or one of the TV's own addresses; anything else gets 403). Reports from Tizen 9/10 TVs say a page can be
+ * refused on 127.0.0.1 while the TV's network address works: when the helper never answers there, the app's diagnosis
+ * (js/proxy.js) asks here whether the helper runs at all. Nothing else is served on it.
+ */
+var LAN_PORT = 18768, lanServer = null;
+function ownAddress(address) {
+  var a = String(address || '').replace(/^::ffff:/, '');
+  if (/^127\./.test(a) || a === '::1') return true;
+  try {
+    var ifs = require('os').networkInterfaces();
+    return Object.keys(ifs).some(function (k) {
+      return (ifs[k] || []).some(function (i) { return i && String(i.address).replace(/^::ffff:/, '') === a; });
+    });
+  } catch (e) { return false; }
+}
+function lanPing(req, res) {
+  try {
+    if (!ownAddress(req.socket && req.socket.remoteAddress)) { res.writeHead(403); return res.end(); }
+    if (req.method === 'GET' && String(req.url).split('?')[0] === '/ping') {
+      return answer(res, 200, { ok: !!delegate, version: active, shellLevel: config.SHELL_LEVEL, error: initError, via: 'lan' });
+    }
+    answer(res, 404, { error: 'Only /ping here' });
+  } catch (e) { try { res.end(); } catch (ignored) { /* gone */ } }
+}
+function listenLan() {
+  if (lanServer) return;
+  try {
+    lanServer = http.createServer(lanPing);
+    lanServer.on('error', function (e) { noteError('lan listen', e); });
+    lanServer.listen(LAN_PORT, '0.0.0.0');
+  } catch (e) { noteError('lan listen', e); lanServer = null; }
+}
 var listening = false, retrying = false, attempts = 0;
 function listenAgain() {
   if (!server || listening) return;
@@ -241,7 +277,9 @@ function start(done) {
     finished = true; clearTimeout(deadline);
     try { if (folder && folder.toURI) { var uri = folder.toURI(); if (uri.indexOf('file://') === 0) apiFolders.push(decodeURIComponent(uri.slice(7))); } } catch (e) { /* optional API */ }
     guardProcess();
-    init();
+    // A throw here once left no listener at all, and `starting` set for good: every later start returned early and the
+    // helper never answered (a suspect for #7). The listener always starts; /ping says what failed.
+    try { init(); } catch (e) { initError = String((e && e.message) || e).slice(0, 200); noteError('init', e); }
     try { activate(); } catch (e) { /* diagnostics and built-in page remain available */ }
     server = http.createServer(handle);
     var current = server;
@@ -255,6 +293,7 @@ function start(done) {
       else retrying = false;
     });
     listenAgain();
+    listenLan();
     starting = false; callbacks();
   }
   // Some service builds expose the filesystem API, others only appInfo or process.env.
@@ -280,4 +319,4 @@ module.exports.onRequest = function () {
     }
   });
 };
-module.exports.onExit = function () { apiGeneration++; cancelRelaunch(); try { if (delegate && delegate.onExit) delegate.onExit(); } finally { if (server) server.close(); server = null; listening = false; retrying = false; delegate = null; active = null; activeDir = null; } };
+module.exports.onExit = function () { apiGeneration++; cancelRelaunch(); try { if (delegate && delegate.onExit) delegate.onExit(); } finally { if (server) server.close(); server = null; if (lanServer) { try { lanServer.close(); } catch (e) { /* closed */ } lanServer = null; } listening = false; retrying = false; delegate = null; active = null; activeDir = null; } };

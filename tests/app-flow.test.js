@@ -407,7 +407,7 @@ async function boot(options = {}) {
     removeItem: (k) => { delete store[k]; } };
   const context = vm.createContext({
     document,
-    ...(options.launcher ? { Launcher: options.launcher, StreamProxy: { ensure: options.ensure || (async () => true) } } : {}),
+    ...(options.launcher ? { Launcher: options.launcher, StreamProxy: { ensure: options.ensure || (async () => true), isDown: options.helperDown || (() => false), diagnosis: options.diagnosis || (() => null) } } : {}),
     ...(options.diag ? { Diag: options.diag } : {}),
     // js/combo.js: options.combo(list) answers a build (the combined master of a video's feeds).
     ...(options.combo ? { FeedCombo: { TAG: 100, feedOf: (t) => t.bandwidth % 100, build: async (list, o) => { combos.push({ list, o }); return options.combo(list, o); } } } : {}),
@@ -5571,16 +5571,50 @@ test('update checks run from the start, also while the app waits for sign-in', a
   assert.equal(checks, 3);
 });
 
-test('a version confirms itself only once its own helper answers', async () => {
+test('a version confirms itself without waiting for its helper, and starts without one (#7)', async () => {
+  // A helper that never answered kept the app on "Startup problem" while the launcher reloaded it every 30 s (2026 M80H).
+  // A downloaded version whose helper fails is rolled back by the launcher page itself (boot.js: helper failure).
   let ready = 0, answer;
   const ensure = () => new Promise((resolve, reject) => { answer = { resolve, reject }; });
   const app = await boot({ launcher: { ...updateLauncher(() => {}), ready() { ready++; } }, ensure });
-  assert.equal(ready, 0, 'not before the helper');
-  answer.resolve(); await app.advance(100); assert.equal(ready, 1);
-  let readyLater = 0, failing;
-  const broken = await boot({ launcher: { ...updateLauncher(() => {}), ready() { readyLater++; } }, ensure: () => new Promise((r, f) => { failing = f; }) });
-  failing(new Error('helper down')); await broken.advance(100);
-  assert.equal(readyLater, 0, 'a version whose helper never answers is not confirmed (the shell rolls it back)');
+  assert.equal(ready, 1, 'confirmed before the helper answers');
+  assert.equal(app.screen(), 'browse');
+  answer.reject(new Error('helper down')); await app.advance(100);
+  assert.equal(app.screen(), 'browse', 'Home stays');
+  assert.ok(!/Startup problem/.test(app.$('login-status').textContent || ''));
+});
+
+test('Settings shows in plain words when the background helper is not running, and what the app found', async () => {
+  const app = await boot({ launcher: { ...updateLauncher(() => {}), ready() {} }, ensure: () => Promise.reject(new Error('helper down')),
+    helperDown: () => true, diagnosis: () => ({ launch: 'ok', wrt_service: 'pending', loopback: 'refused', lan: 'answered', running: 'yes' }) });
+  await app.press('UP');
+  await app.pick(/^Nicholas$/, ['RIGHT']);
+  await app.advance(500);
+  const text = app.$('list-inner').textContent;
+  assert.match(text, /Background helper not running/);
+  assert.match(text, /Multiview and app updates are off on this TV for now/);
+  assert.match(text, /It runs, but the app can't reach it/);
+  assert.doesNotMatch(text, /loopback|127\.0\.0\.1|wrt/, 'no technical text');
+  const fine = await boot({ launcher: { ...updateLauncher(() => {}), ready() {} } });
+  await fine.press('UP');
+  await fine.pick(/^Nicholas$/, ['RIGHT']);
+  await fine.advance(500);
+  assert.doesNotMatch(fine.$('list-inner').textContent, /Background helper/);
+});
+
+test('while the helper is down, a video plays a way that needs no helper', async () => {
+  // Encrypted 4K HDR plays through the helper (AVPlay); the clear SDR offer (replays, Nov 2026) needs none.
+  const offer = (id, channel, opts) => (opts && opts.cbcs === false ? Promise.resolve({ url: 'https://cdn/' + id + '/' + (channel || 'main') + '.m3u8' })
+    : premiumOffer(id, channel, opts));
+  const app = await premiumHdr({ play: offer, launcher: { ...updateLauncher(() => {}), ready() {} },
+    ensure: () => Promise.reject(new Error('helper down')), helperDown: () => true });
+  await play(app, 'Race');
+  await app.advance(3000);
+  assert.equal(app.screen(), 'player');
+  const way = app.player.current && app.player.current.capsPath;
+  assert.ok(way && !app.context.Ways.get(way).helper, 'plays ' + way);
+  assert.ok(app.player.loads.every((l) => !/hdr\.m3u8$/.test(l.url)), 'the helper\'s way is not tried');
+  assert.ok(!(app.context.Caps.report().paths['avplay:hdr'] || {}).failed, 'nothing held against it on this TV');
 });
 
 test('failed starts the shell kept go into the diagnostics log once, then are acknowledged', async () => {

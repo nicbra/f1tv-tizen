@@ -448,6 +448,20 @@
     });
   }
 
+  /**
+   * Settings → About, only while the app's background helper doesn't answer: in plain words what is off, and what the
+   * app found out (for a viewer who reports it; js/proxy.js diagnose).
+   */
+  function helperRow() {
+    if (typeof StreamProxy === 'undefined' || !StreamProxy.isDown || !StreamProxy.isDown()) return [];
+    var d = StreamProxy.diagnosis && StreamProxy.diagnosis(), found = '';
+    if (d) {
+      found = d.running === 'yes' || d.lan === 'answered' ? ' It runs, but the app can\'t reach it.' : d.running === 'no' ? ' It did not start.' : '';
+    }
+    return [{ info: true, what: 'Background helper not running',
+      sub: 'Multiview and app updates are off on this TV for now, and some videos play in lower quality.' + found }];
+  }
+
   function showQr(url) {
     var qr = qrcode(0, 'M');
     qr.addData(url);
@@ -2091,7 +2105,7 @@
             syncUpdateSetting();
             openAccount(idx);
           } }
-      ]).concat([
+      ]).concat(helperRow()).concat([
         { what: 'Playback on this TV', sub: capsSummary(), preview: 'caps', run: function (idx) { showCaps(idx); } }
       ]).concat(diagRows(openAccount)).concat([
         { info: true, what: 'Unofficial F1 TV app', sub: 'Not affiliated with Formula 1.' }
@@ -2618,8 +2632,14 @@
    */
   function wayOpen(way) { return engineUp(way) && !isOff(way) && pathUsable(way); }
 
-  /** The way's engine can still play until the app restarts (H.264 multiview's big feed plays on AVPlay: js/ways.js). */
-  function engineUp(way) { return Player.engineOpen(Ways.engine(way)); }
+  /**
+   * The way's engine can still play until the app restarts (H.264 multiview's big feed plays on AVPlay: js/ways.js), and
+   * the stream helper answers where the way needs it (StreamProxy.isDown: asked again in the background).
+   */
+  function engineUp(way) {
+    var w = Ways.get(way);
+    return Player.engineOpen(Ways.engine(way)) && !(w && w.helper && typeof StreamProxy !== 'undefined' && StreamProxy.isDown && StreamProxy.isDown());
+  }
 
   var RESTART_STUCK = 'The TV\'s video player is stuck. Restart the app to continue where you were.';
 
@@ -5697,9 +5717,14 @@
     noteRelaunch();
     // Update checks from the start, also while sign-in or the network still holds the app (a fix may be waiting).
     checkForUpdate();
-    // Confirmed once the synchronous boot screen is up and this version's own helper answers: before any
-    // network-dependent startup (an offline TV must not roll back a good version).
-    (typeof Launcher !== 'undefined' ? StreamProxy.ensure() : Promise.resolve())
+    // Confirmed once the boot screen is up, before any network-dependent startup (an offline TV must not roll back a good
+    // version). The helper is not waited for: one that never answers (#7, a 2026 M80H) kept the app on "Startup
+    // problem" and the launcher reloading it every 30 s. Without it the app plays what needs no helper (js/ways.js).
+    if (typeof Launcher !== 'undefined') {
+      // What failed is diagnosed and reported by StreamProxy (helper.unreachable).
+      StreamProxy.ensure().catch(function (e) { diag('helper.down', { error: e }, 'warn'); });
+    }
+    Promise.resolve()
       .then(function () { launcherReady(); reportFailedStarts(); return Player.init($('video'), $('av-player')); })
       .then(function () { return F1Api.refreshConfig(); })
       .then(function () { return ensureSession(); })

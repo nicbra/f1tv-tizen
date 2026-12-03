@@ -449,16 +449,22 @@ function serviceShell(t, opts = {}) {
   updater.unpack(builtin.archive, path.join(root, 'builtin'), builtin.manifest);
   const svc = updater.create({ root, config: { ...config, keys }, builtin, candidates: [path.join(root, 'data')], build: { updates: true } });
   install(svc, fixture('1.1.0', { files: [['index.html', Buffer.from('Broken')], ['service/service.js', Buffer.from("throw Error('broken load');")]] }));
-  let handler, closed = false;
+  let handler, lan = null, closed = false;
   const timers = new Map(); let seq = 0;
   // Never the runner's own process: the shell's exception guard would hide failing tests.
   const processListeners = {}, fakeProcess = { env: {}, on(name, fn) { processListeners[name] = fn; } };
   const server = { errorHandler: null, listeningHandler: null, listens: 0, free: false };
   const module = { exports: {} };
   const req = (p) => p === './config' ? { ...config, keys } : p === '../launcher-build' ? { updates: true } :
-    p === './builtin.json' ? builtin : p === './common' ? common : p === './updater' ? { ...updater, create: () => svc } :
-    p === 'http' ? { createServer: (h) => { handler = h; return { on(name, fn) { if (name === 'error') server.errorHandler = fn; if (name === 'listening') server.listeningHandler = fn; },
-      listen(port, addr) { server.listens++; assert.equal(port, 18765); assert.equal(addr, '127.0.0.1'); if (server.free) server.listeningHandler(); }, close() { closed = true; } }; } } : require(p);
+    p === './builtin.json' ? builtin : p === './common' ? common : p === './updater' ? { ...updater, create: () => { if (opts.initThrows) throw new Error('data folder not writable'); return svc; } } :
+    p === 'http' ? { createServer: (h) => { const own = {}; let port = null; return { on(name, fn) { own[name] = fn; },
+      listen(at, addr) {
+        port = at;
+        // The second listener: /ping only, on every address (the app's diagnosis of a helper it can't reach).
+        if (at === 18768) { assert.equal(addr, '0.0.0.0'); lan = h; return; }
+        handler = h; server.errorHandler = own.error; server.listeningHandler = own.listening;
+        server.listens++; assert.equal(at, 18765); assert.equal(addr, '127.0.0.1'); if (server.free) server.listeningHandler();
+      }, close() { if (port !== 18768) closed = true; } }; } } : require(p);
   req.cache = require.cache;
   vm.runInNewContext(read('shell/service.js'), { require: req, module, __dirname: path.join(root, 'launcher'), Buffer, process: fakeProcess, tizen: opts.tizen, console: { log() {} }, setTimeout: (fn, ms) => { timers.set(++seq, { fn, ms }); return seq; }, clearTimeout: (id) => timers.delete(id) });
   module.exports.onStart();
@@ -466,7 +472,11 @@ function serviceShell(t, opts = {}) {
     const res = { writeHead(code, headers) { this.code = code; this.headers = headers; }, end(body) { this.body = body; }, destroy() { this.destroyed = true; } };
     handler({ url, method, headers: { origin } }, res); return res;
   }
-  return { root, files, svc, module, call, timers, closed: () => closed, processListeners, server };
+  function callLan(url, peer, method = 'GET') {
+    const res = { writeHead(code, headers) { this.code = code; this.headers = headers; }, end(body) { this.body = body; }, destroy() { this.destroyed = true; } };
+    lan({ url, method, headers: {}, socket: { remoteAddress: peer } }, res); return res;
+  }
+  return { root, files, svc, module, call, callLan, timers, closed: () => closed, processListeners, server };
 }
 
 test('exceptions escaping bundle helper callbacks are kept and shown, and the listener keeps answering', (t) => {
@@ -481,6 +491,39 @@ test('exceptions escaping bundle helper callbacks are kept and shown, and the li
   assert.equal(errors.count, 14);
   assert.equal(errors.last.length, 10, 'only the latest ten are kept');
   assert.match(errors.last[9].error, /again 11/); assert.equal(errors.last[9].version, '1.0.0');
+});
+
+test('a launcher that cannot set up its updater still listens and says why (#7: a helper that never answered)', (t) => {
+  const { call, server } = serviceShell(t, { initThrows: true });
+  assert.equal(server.listens, 1, 'the listener starts anyway');
+  const ping = JSON.parse(call('/ping').body);
+  assert.equal(ping.ok, false);
+  assert.match(ping.error, /data folder not writable/);
+  const info = call('/launcher/info?start=1&retry=1');
+  assert.equal(info.code, 503, 'the page then starts its built-in copy');
+});
+
+test('the second listener answers /ping only, and only to the TV itself (diagnosis of a helper the page can\'t reach)', (t) => {
+  const { callLan } = serviceShell(t);
+  const own = JSON.parse(callLan('/ping', '127.0.0.1').body);
+  assert.equal(own.via, 'lan');
+  assert.equal(own.ok, true);
+  assert.equal(callLan('/ping', '::ffff:127.0.0.1').code, 200);
+  assert.equal(callLan('/ping', '192.0.2.7').code, 403, 'another device on the network');
+  assert.equal(callLan('/launcher/info', '127.0.0.1').code, 404, 'nothing else is served there');
+  assert.equal(callLan('/ping', '127.0.0.1', 'POST').code, 404);
+});
+
+test('the built-in copy is started again after a failed start once, then left as it is (#7 reloaded every 30 s)', () => {
+  const first = bootShell({ updates: false });
+  assert.equal(first.ctx.Launcher.version, '1.0.0');
+  [...first.timers.values()].find((x) => x.ms === 30000).fn();
+  assert.equal(first.reloaded(), 1);
+  const second = bootShell({ updates: false, state: JSON.parse(first.store['f1tv.launcher']) });
+  assert.equal(second.ctx.Launcher.version, '1.0.0');
+  [...second.timers.values()].find((x) => x.ms === 30000).fn();
+  assert.equal(second.reloaded(), 0, 'not started over and over');
+  assert.ok(second.requests.some(([method, url]) => method === 'POST' && url.includes('/launcher/mark?version=1.0.0')));
 });
 
 test('a port still held by a previous helper process is retried every 2 s for a minute', (t) => {

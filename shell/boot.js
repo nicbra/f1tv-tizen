@@ -26,6 +26,13 @@
     failed = true; clearTimeout(timer);
     reason = typeof reason === 'string' ? reason : 'script error';
     common.fail(state, selected.manifest.version, reason);
+    // The built-in copy is the last one: reloading it over and over helps nobody (#7 reloaded every 30 s). From its
+    // second failed start in a row the page stays as it is; the viewer can still restart the app.
+    if (selected.builtin && (state.failures[selected.manifest.version] || 0) >= 2) {
+      save();
+      request(api + '/launcher/mark?version=' + selected.manifest.version + '&reason=' + encodeURIComponent(reason), 'POST', false, function () {});
+      return;
+    }
     state.fallback = selected.manifest.version; save();
     request(api + '/launcher/mark?version=' + selected.manifest.version + '&reason=' + encodeURIComponent(reason), 'POST', false, function () { location.reload(); });
   }

@@ -5,7 +5,7 @@ var StreamProxy = (function () {
 
   // A helper that accepts the connection but never answers (a wedged delegate) must not hang the player or the app's
   // start. Chromium 47 has no AbortController: each step races a timer, and a late answer is ignored.
-  var PING_MS = 8000, LAUNCH_MS = 10000, ENSURE_MS = 20000;
+  var PING_MS = 8000, LAUNCH_MS = 10000, ENSURE_MS = 20000, WRT_AFTER_MS = 8000, LAN_PORT = 18768;
   // The helper's own failures, with their cause for the recovery (js/failure.js): busy or not started is transient; a
   // manifest it refused is this video's.
   function helperError(message, cause) {
@@ -36,39 +36,213 @@ var StreamProxy = (function () {
     }), ms || PING_MS).catch(function () { return false; });
   }
 
-  function launch() {
-    return new Promise(function (resolve, reject) {
+  function helperId() {
+    try { return tizen.application.getCurrentApplication().appInfo.packageId + '.Helper'; } catch (e) { return null; }
+  }
+
+  // The TV's error names (WebAPIException and the JS engine's) the diagnostics keep; any other is 'other'.
+  var ERROR_NAMES = ['NotFoundError', 'SecurityError', 'InvalidValuesError', 'TypeMismatchError', 'UnknownError',
+    'ServiceNotAvailableError', 'NotSupportedError', 'AbortError', 'TypeError', 'ReferenceError', 'SyntaxError'];
+  function errorName(e) { var n = e && e.name; return ERROR_NAMES.indexOf(n) >= 0 ? n : 'other'; }
+
+  /**
+   * The usual start: launchAppControl with the service operation (Tizen 3 to the 2025 TVs). `seen` records what the TV
+   * said: 'ok', 'refused' (+ launch_error), 'unavailable'; the caller sets 'no_answer' when it never calls back.
+   */
+  function launch(seen) {
+    return new Promise(function (resolve) {
+      var id = helperId();
+      if (!id) { seen.launch = 'unavailable'; return resolve(); }
       try {
-        var pkg = tizen.application.getCurrentApplication().appInfo.packageId;
-        tizen.application.launchAppControl(
-          new tizen.ApplicationControl('http://tizen.org/appcontrol/operation/service'),
-          pkg + '.Helper', resolve, function (e) { reject(new Error(e.message)); });
-      } catch (e) { reject(e); }
+        tizen.application.launchAppControl(new tizen.ApplicationControl('http://tizen.org/appcontrol/operation/service'), id,
+          function () { seen.launch = 'ok'; resolve(); },
+          function (e) { seen.launch = 'refused'; seen.launch_error = errorName(e); resolve(); });
+      } catch (e) { seen.launch = 'refused'; seen.launch_error = errorName(e); resolve(); }
     });
   }
 
+  /*
+   * Samsung's documented way for a web app to start its own service: wrt:service, startService(id), or the Service class
+   * newer runtimes export instead. Reports from 2026 TVs (Tizen 10: TU43U8005H, M73H) and later 2025 firmware: the
+   * launch above answers "ok" and nothing starts; this did (#7 is a 2026 M80H). Tried only when the usual launch hasn't
+   * brought the helper up within WRT_AFTER_MS, so TVs where it works see no change. Older engines can't parse import():
+   * it is compiled at run time (the app's CSP allows that), and any failure just means "not there".
+   */
+  function wrtStart(seen, needed) {
+    var id = helperId(), loading;
+    if (!id) { seen.wrt = 'no_api'; return Promise.resolve(); }
+    seen.wrt = 'pending';   // until it says otherwise (a start that never settles stays this)
+    try { loading = new Function('return import("wrt:service")')(); } catch (e) { seen.wrt = 'no_api'; return Promise.resolve(); }
+    return Promise.resolve(loading).then(function (m) {
+      var hasStart = !!m && typeof m.startService === 'function', hasClass = !!m && typeof m.Service === 'function';
+      seen.wrt_exports = hasStart && hasClass ? 'both' : hasStart ? 'startService' : hasClass ? 'Service' : 'none';
+      if (!hasStart && !hasClass) { seen.wrt = 'no_api'; return; }
+      // The helper may have answered while the module loaded: then nothing is started (Codex review).
+      if (!needed()) { seen.wrt = 'not_tried'; return; }
+      var started = hasStart ? m.startService(id) : new m.Service(id).start();
+      // Its promise may never settle (an M73H, Tizen 10): the pings decide; this notes what it said within 4 s.
+      return within(Promise.resolve(started).then(function () { seen.wrt = 'started'; },
+        function (e) { seen.wrt = 'start_failed'; seen.wrt_error = errorName(e); }), 4000, function (resolve) { seen.wrt = 'pending'; resolve(); });
+    }).catch(function (e) {
+      if (seen.wrt === 'pending') { seen.wrt = seen.wrt_exports ? 'start_failed' : 'no_api'; seen.wrt_error = errorName(e); }
+    });
+  }
+
+  /*
+   * What can be learned when the helper never answered (helper.unreachable in the diagnostics, Settings → About): how
+   * 127.0.0.1 fails (refused: nothing listens; timeout; an answer not ours; ours but not ready, or its setup failed),
+   * whether the helper process runs, and whether it answers on the TV's own network address (the shell's second
+   * listener, /ping only: reports of loopback blocked per app on Tizen 9/10).
+   */
+  var diagnosis = null;
+  function settleIn(promise, ms, fallback) { return within(promise, ms, function (resolve) { resolve(fallback); }); }
+  function probeLoopback() {
+    var t0 = Date.now();
+    return settleIn(fetch(BASE + '/ping', { cache: 'no-store' }).then(function (r) {
+      return r.text().then(function (text) {
+        var info = null;
+        try { info = JSON.parse(text); } catch (e) { /* not ours */ }
+        if (!info || typeof info.ok !== 'boolean') return { outcome: 'other_answer' };
+        return { outcome: info.ok ? 'answered' : 'not_ready', setupFailed: !!info.error };
+      });
+    }, function () { return { outcome: Date.now() - t0 < 2500 ? 'refused' : 'timeout' }; }).catch(function () { return { outcome: 'other_answer' }; }),
+    4000, { outcome: 'timeout' });
+  }
+  function tvAddress() {
+    return new Promise(function (resolve) {
+      var ok = function (ip) { return typeof ip === 'string' && /^\d+\.\d+\.\d+\.\d+$/.test(ip) && ip !== '0.0.0.0' ? ip : null; };
+      try { var ip = ok(webapis.network.getIp()); if (ip) return resolve(ip); } catch (e) { /* not there */ }
+      function wired() {
+        try { tizen.systeminfo.getPropertyValue('ETHERNET_NETWORK', function (n) { resolve(ok(n && n.ipAddress)); }, function () { resolve(null); }); }
+        catch (e) { resolve(null); }
+      }
+      try {
+        tizen.systeminfo.getPropertyValue('WIFI_NETWORK', function (w) { if (ok(w && w.ipAddress)) resolve(w.ipAddress); else wired(); }, wired);
+      } catch (e) { wired(); }
+    });
+  }
+  function probeLan() {
+    return settleIn(tvAddress(), 3000, null).then(function (ip) {
+      if (!ip) return 'no_address';
+      var t0 = Date.now();
+      return settleIn(fetch('http://' + ip + ':' + LAN_PORT + '/ping', { cache: 'no-store' }).then(function (r) { return r.ok ? 'answered' : 'other_answer'; },
+        function () { return Date.now() - t0 < 2500 ? 'refused' : 'timeout'; }), 4000, 'timeout');
+    });
+  }
+  function running() {
+    var id = helperId();
+    if (!id) return Promise.resolve('unknown');
+    return settleIn(new Promise(function (resolve) {
+      try {
+        tizen.application.getAppsContext(function (list) {
+          resolve((list || []).some(function (c) { return c && c.appId === id; }) ? 'yes' : 'no');
+        }, function () { resolve('unknown'); });
+      } catch (e) { resolve('unknown'); }
+    }), 3000, 'unknown');
+  }
+  function diagnose(seen, waited) {
+    var at = health;
+    var safe = function (p, fallback) { return p.catch(function () { return fallback; }); };
+    return Promise.all([safe(probeLoopback(), { outcome: 'other_answer' }), safe(probeLan(), 'timeout'), safe(running(), 'unknown')]).then(function (r) {
+      // The helper answered meanwhile (an ask or a background check): nothing to report (Codex review).
+      if (health !== at || !down) return null;
+      var out = { launch: seen.launch, wrt_service: seen.wrt, waited_ms: Math.max(0, Math.min(120000, Math.round(waited))) };
+      if (seen.launch_error) out.launch_error = seen.launch_error;
+      if (seen.wrt_exports) out.wrt_exports = seen.wrt_exports;
+      if (seen.wrt_error) out.wrt_error = seen.wrt_error;
+      out.loopback = r[0].outcome;
+      if (r[0].setupFailed) out.helper_setup = 'failed';
+      out.lan = r[1];
+      // A helper wrt:service started is not in the TV's list of running apps (one the usual launch started is; Q77A,
+      // Tizen 6, 2026-12-03): after that start, "not listed" says nothing about it.
+      out.running = r[2] === 'no' && (seen.wrt === 'started' || seen.wrt === 'pending') ? 'unknown' : r[2];
+      diagnosis = out;
+      try { if (typeof Diag !== 'undefined' && Diag.note) Diag.note('helper.unreachable', out, 'warn'); } catch (e) { /* no log */ }
+      try { if (typeof DiagUpload !== 'undefined' && DiagUpload.helperUnreachable) DiagUpload.helperUnreachable(out); } catch (e) { /* none */ }
+      return out;
+    });
+  }
+
+  /*
+   * A helper that didn't answer for a whole ensure() is down: the app plays on without it (only the ways that need it are
+   * left out, js/ways.js `helper`; #7, a 2026 M80H whose helper never answered, looped on "Startup problem"). While down,
+   * a call asks once, briefly, instead of waiting ENSURE_MS again, and the helper is asked again now and then in the
+   * background (30 s, 1, 2, then every 5 min) so the ways come back when it does.
+   */
+  var down = false, recheck = null, rechecks = 0, RECHECK_MS = [30000, 60000, 120000, 300000];
+  var health = 0;          // bumped by each ask and each answer: a failure seen by an older ask doesn't overrule a newer answer
+  var asking = null;       // the full ensure() under way, shared by everyone who asks meanwhile
+  function markDown(asked) {
+    if (asked !== health) return;
+    down = true;
+    clearTimeout(recheck);
+    recheck = setTimeout(function () {
+      var mine = ++health;
+      ping(2000).then(function (up) {
+        if (mine !== health) return;
+        if (up) return markUp();
+        rechecks++;
+        markDown(mine);
+      });
+    }, RECHECK_MS[Math.min(rechecks, RECHECK_MS.length - 1)]);
+  }
+  var ups = 0;   // answers found so far (any ensure or background check)
+  function markUp() { health++; ups++; down = false; rechecks = 0; clearTimeout(recheck); }
+
   /**
    * Resolves once the helper answers. A start can take a while (a cold Node start, or an update being installed),
-   * so it keeps asking for ENSURE_MS from the call, whether the pings are refused or hang.
+   * so it keeps asking for ENSURE_MS from the call, whether the pings are refused or hang. Known down: one brief ask.
    */
   function ensure() {
-    var since = Date.now();
+    if (down) {
+      return ping(2000).then(function (up) {
+        if (!up) throw helperError('Stream helper service did not start', 'transient');
+        markUp();   // an answer is the news: what older asks still find out no longer counts
+        return true;
+      });
+    }
+    if (asking) return asking;
+    var since = Date.now(), asked = ++health, seen = { launch: 'not_tried', wrt: 'not_tried' }, wrtTried = false, launched = 0, upsAt = ups;
+    // Whether the helper answered anywhere since this ask began (this wait, a later ask or a background check).
+    function answeredSince() { return ups !== upsAt; }
     function left() { return ENSURE_MS - (Date.now() - since); }
-    return ping().then(function (up) {
+    var p = asking = ping().then(function (up) {
       if (up) return true;
-      // A launch that never calls back is not an answer either way: the pings decide.
-      return within(launch(), LAUNCH_MS, function (resolve) { resolve(); }).then(function () {
+      // A launch that never calls back, or one refused, is not an answer either way: the pings decide.
+      return within(launch(seen), LAUNCH_MS, function (resolve) { if (seen.launch === 'not_tried') seen.launch = 'no_answer'; resolve(); }).then(function () {
+        launched = Date.now();
         return new Promise(function (resolve, reject) {
           (function wait() {
-            if (left() <= 0) return reject(helperError('Stream helper service did not start', 'transient'));
+            if (left() <= 0) {
+              diagnose(seen, Date.now() - since);
+              return reject(helperError('Stream helper service did not start', 'transient'));
+            }
             ping(Math.max(1000, Math.min(PING_MS, left()))).then(function (ok) {
               if (ok) return resolve(true);
+              // The usual launch had WRT_AFTER_MS and this ping found nothing: the documented start, once, unless the TV
+              // lists the helper as running. wrt:service beside a running helper starts a second copy (Q77A, 2026-12-03:
+              // it waited for the port and took it over after a reinstall); a listed helper that doesn't answer is slow,
+              // cut off from 127.0.0.1 or hung on the port, and a copy helps with none of these. Still started after
+              // this wait gave up (a launch that never called back leaves little of it): the background checks find it.
+              if (!wrtTried && Date.now() - launched >= WRT_AFTER_MS) {
+                wrtTried = true;
+                running().then(function (r) { if (r !== 'yes' && !answeredSince()) wrtStart(seen, function () { return !answeredSince(); }); });
+              }
               setTimeout(wait, 250);
             });
           })();
         });
       });
+    }).then(function (v) {
+      if (asking === p) asking = null;
+      markUp();
+      return v;
+    }, function (e) {
+      if (asking === p) asking = null;
+      markDown(asked);
+      throw e;
     });
+    return p;
   }
 
   /** shift: seconds behind live. langs: preferred { audio, text } language codes. */
@@ -166,7 +340,7 @@ var StreamProxy = (function () {
     return HdrStream.regrid(streams, layout, { id: stream.grid.id, at: at, prepareOnly: prepareOnly });
   }
 
-  return { ensure: ensure, manifest: manifest, hdrManifest: hdrManifest, hdrLive: hdrLive, gridManifest: gridManifest, gridLive: gridLive, regrid: regrid };
+  return { ensure: ensure, isDown: function () { return down; }, diagnosis: function () { return diagnosis; }, manifest: manifest, hdrManifest: hdrManifest, hdrLive: hdrLive, gridManifest: gridManifest, gridLive: gridLive, regrid: regrid };
 })();
 
 // The helper's recent requests (CDN host, status, ms; no paths or tokens), added to warnings and errors.

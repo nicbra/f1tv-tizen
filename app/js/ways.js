@@ -7,6 +7,8 @@
  *            none: when ruled out, the app plays without them.
  *   needs    a way it depends on: native 4K HDR is decrypted the same way as native CBCS
  *   browser  the browser protection it needs: a TV whose browser refuses cenc has no Shaka CENC
+ *   helper   it plays through the app's stream helper (manifests it builds or fixes, grids it stitches): left out
+ *            while the helper doesn't answer (StreamProxy.isDown)
  * The diagnostics upload reports each by its name (the log server's `Path` vocabulary has them all).
  */
 var Ways = (function () {
@@ -14,18 +16,18 @@ var Ways = (function () {
 
   var LIST = {
     'shaka:cenc': { label: 'Shaka, CENC', engine: 'shaka', group: 'sdr', browser: 'cenc' },
-    'avplay:cbcs': { label: 'AVPlay, CBCS', engine: 'avplay', group: 'sdr' },
-    'avplay:cenc': { label: 'AVPlay, CENC', engine: 'avplay', group: 'sdr' },
+    'avplay:cbcs': { label: 'AVPlay, CBCS', engine: 'avplay', group: 'sdr', helper: true },
+    'avplay:cenc': { label: 'AVPlay, CENC', engine: 'avplay', group: 'sdr', helper: true },
     'avplay:clear': { label: 'AVPlay, unprotected video', engine: 'avplay', group: 'clear' },
     'shaka:clear': { label: 'Shaka, unprotected video', engine: 'shaka', group: 'clear' },
-    'avplay:hdr': { label: 'AVPlay, 4K HDR', engine: 'avplay', needs: 'avplay:cbcs' },
+    'avplay:hdr': { label: 'AVPlay, 4K HDR', engine: 'avplay', needs: 'avplay:cbcs', helper: true },
     'shaka:hdr': { label: 'Shaka, unprotected 4K HDR', engine: 'shaka' },
-    'avplay:ac3': { label: 'AVPlay, 5.1 sound in 4K HDR', engine: 'avplay' },
+    'avplay:ac3': { label: 'AVPlay, 5.1 sound in 4K HDR', engine: 'avplay', helper: true },
     'shaka:hlsaes': { label: 'Shaka, 4K HDR (AES-128 HLS)', engine: 'shaka' },
-    'shaka:tmgrid': { label: 'Shaka, 4K HDR multiview (AES-128 HLS)', engine: 'shaka', multiview: true },
-    'avplay:grid': { label: 'AVPlay, multiview', engine: 'avplay', multiview: true },
-    'shaka:grid': { label: 'Shaka, multiview', engine: 'shaka', multiview: true },
-    'avplay:drmgrid': { label: 'AVPlay, copy-protected multiview', engine: 'avplay', multiview: true },
+    'shaka:tmgrid': { label: 'Shaka, 4K HDR multiview (AES-128 HLS)', engine: 'shaka', multiview: true, helper: true },
+    'avplay:grid': { label: 'AVPlay, multiview', engine: 'avplay', multiview: true, helper: true },
+    'shaka:grid': { label: 'Shaka, multiview', engine: 'shaka', multiview: true, helper: true },
+    'avplay:drmgrid': { label: 'AVPlay, copy-protected multiview', engine: 'avplay', multiview: true, helper: true },
     'mvsoft:h264': { label: 'Software decoding, H.264 multiview', engine: 'avplay', multiview: true }
   };
 

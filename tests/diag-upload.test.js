@@ -413,6 +413,20 @@ test('failed launcher starts: only those since the viewer said yes, with a mappe
   assert.ok(!t.sent.some((s) => /crashes$/.test(s.url)), 'no anonymous crash reports');
 });
 
+test('a helper that never answered: one event a run, with only the fixed values (helper.unreachable)', async () => {
+  const t = load({ answer: ok });
+  t.U.setEnabled(true);
+  t.U.helperUnreachable({ launch: 'ok', wrt_service: 'pending', wrt_exports: 'Service', loopback: 'refused', lan: 'answered',
+    running: 'yes', waited_ms: 20250, launch_error: 'Something odd at /x', extra: 'dropped' });
+  t.U.helperUnreachable({ launch: 'refused', wrt_service: 'no_api', loopback: 'timeout', lan: 'no_address', running: 'no' });
+  await t.run(60000);
+  const rows = t.sent.filter((s) => /events$/.test(s.url)).flatMap((s) => s.body.events).filter((e) => e.name === 'helper.unreachable');
+  assert.equal(rows.length, 1, 'once a run');
+  assert.equal(rows[0].level, 'warn');
+  assert.deepEqual(rows[0].fields, { launch: 'ok', wrt_service: 'pending', wrt_exports: 'Service', loopback: 'refused', lan: 'answered',
+    running: 'yes', waited_ms: 20250 });
+});
+
 test('with diagnostics off nothing goes out, crashes included; crash reports waiting from an older version are forgotten', async () => {
   const caps = { report: () => ({}), usable: () => true, previousRun: () => ({ path: 'avplay:hdr', minutes: 2 }) };
   const store = { 'f1tv.diag.crashes': JSON.stringify({ items: [{ id: 'x', name: 'js.error', fields: {}, count: 1, at: NOW, dims: {} }] }) };

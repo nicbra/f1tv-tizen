@@ -36,7 +36,8 @@ test('config.xml points at files that exist', () => {
 test('the background service id is the one the app launches', () => {
   const pkg = /package="([^"]+)"/.exec(config)[1];
   const service = /<tizen:service id="([^"]+)"/.exec(config)[1];
-  assert.match(read('app/js/proxy.js'), /pkg \+ '\.Helper'/);
+  // The id the app starts (js/proxy.js helperId; tests/ui.test.js checks the id it really launches).
+  assert.match(read('app/js/proxy.js'), /packageId \+ '\.Helper'/);
   assert.equal(service, pkg + '.Helper');
 });
 
