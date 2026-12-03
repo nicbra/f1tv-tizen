@@ -183,7 +183,10 @@ function handleLine(feed, line) {
 function fetchFeed(feed) {
   var j = job;
   return fetch(BASE + j.path + feed + '.jsonStream', { headers: { Authorization: 'Bearer ' + j.token }, cache: 'no-store' }).then(function (r) {
-    // Missing feeds (e.g. LapCount in practice) come back as 403 from the archive's storage.
+    // Missing feeds (e.g. LapCount in practice) come back as 403 from the archive's storage. SessionInfo is in every
+    // archive: refused, the whole archive is (not yet public, or the token not accepted), and the diagnostics say so
+    // instead of "archive_unavailable" (two Tizen 5.5 TVs, 2026-11-30: cause unknown).
+    if (r.status === 403 && feed === 'SessionInfo') { var refused = new Error(feed + ': HTTP 403'); refused.status = 403; throw refused; }
     if (r.status === 404 || r.status === 403) return '';
     if (!r.ok) { var e = new Error(feed + ': HTTP ' + r.status); e.status = r.status; throw e; }
     return r.text();
@@ -268,7 +271,11 @@ function replayCollected() {
   });
   var fromClock = clock.length ? median(clock) + CLOCK_LEAD : null;
   // No heartbeats (missing feed): the session clock alone gives the base.
-  if (!beats.length && fromClock == null) throw new Error('No timing data for this session yet');
+  if (!beats.length && fromClock == null) {
+    var none = new Error('No timing data for this session yet');
+    none.category = 'archive_unavailable';
+    throw none;
+  }
   j.base = beats.length ? median(beats) : fromClock;
   if (!plausible(j.path, j.base) && fromClock != null && plausible(j.path, fromClock)) j.base = fromClock;
   // SessionData after the pause repeats the whole status history, the earlier broadcast's 'Started' included.
@@ -396,7 +403,9 @@ function start(m) {
     if (job !== j) return;
     // No archive yet: a live session. Follow F1's real-time feed instead.
     if (m.live && !j.stopped) return startLive(m);
-    var category = err && err.status ? 'http' : err instanceof SyntaxError ? 'parse' : err instanceof TypeError ? 'network' : 'archive_unavailable';
+    // Each kind by what it is: 'archive_unavailable' was every other error, which hid a Tizen 5.5 failure (2026-11-30).
+    var category = err && err.category ? err.category : err && err.status ? 'http' : err instanceof SyntaxError ? 'parse'
+      : err instanceof TypeError ? 'network' : 'other';
     self.postMessage({ type: 'error', message: err.message, category: category });
   });
 }

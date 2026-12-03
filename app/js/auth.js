@@ -115,8 +115,17 @@ var Auth = (function () {
     }, true);
   }
 
-  /** Resolves with a token; the promise has cancel(). onCode receives each new or renewed code. */
-  function pair(onCode) {
+  /** The network's trouble: no answer (in time), a server failure, or fetch itself failing; F1's Fault answer is a refusal. */
+  function networkTrouble(e) {
+    return !!e && !e.fault && (!!e.timedOut || (typeof e.status === 'number' ? e.status >= 500
+      : e.name === 'TypeError' && /fetch|network/i.test(String(e.message))));
+  }
+
+  /**
+   * Resolves with a token; the promise has cancel(). onCode receives each new or renewed code; onTrouble (optional) is
+   * told while the network keeps a code from coming: asked again every 5 s (it gave up at once, and only a restart helped).
+   */
+  function pair(onCode, onTrouble) {
     var cancelled = false;
     var timer = null;
     var p = new Promise(function (resolve, reject) {
@@ -127,7 +136,10 @@ var Auth = (function () {
           onCode(String(res.RendezvousCode).toUpperCase());
           poll(res.RendezvousCode, res.AuthenticationKey);
         }).catch(function (e) {
-          if (!cancelled) reject(e);
+          if (cancelled) return;
+          if (!networkTrouble(e)) return reject(e);
+          if (onTrouble) { try { onTrouble(e); } catch (ignored) { /* the screen's */ } }
+          timer = setTimeout(fresh, 5000);
         });
       }
       function poll(code, key) {
@@ -145,7 +157,8 @@ var Auth = (function () {
               if (status === STATUS.EXPIRED || status === STATUS.INVALID) return fresh();
               poll(code, key);
             })
-            .catch(function () { poll(code, key); });
+            // The network keeps polling; a refusal (F1's Fault, a 4xx) ends it (it polled refusals for ever).
+            .catch(function (e) { if (cancelled) return; if (networkTrouble(e)) poll(code, key); else reject(e); });
         }, POLL_MS);
       }
       fresh();

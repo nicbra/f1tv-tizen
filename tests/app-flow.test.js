@@ -594,6 +594,14 @@ function raceTiming(path, t) {
 
 // ---------- tests ----------
 
+test('F1\'s component names for its top rail ("Home Hero - All platforms Carousel QAT") show as "Featured"', async () => {
+  for (const label of ['Home Hero - All platforms Carousel QAT', 'Home Super Hero Carousel']) {
+    const app = await boot({ pages: { '/home': [rail(label, [tileItem(101, 'Race'), tileItem(103, 'Qualifying')]), rail('Latest', [tileItem(104, 'Pre-Race Show')])] } });
+    const titles = app.$('rails').querySelectorAll('.rail-title').map((e) => e.textContent);
+    assert.deepEqual(titles, ['Featured', 'Latest'], label);
+  }
+});
+
 test('the app boots to Home with the top nav and the first rail focused', async () => {
   const app = await boot();
   assert.equal(app.screen(), 'browse');
@@ -4682,6 +4690,34 @@ test('a broadcast opened before F1 has it on air waits on its artwork and opens 
   assert.ok(['feeds', 'player'].includes(app.screen()), app.screen());
 });
 
+test('a downloaded update waits while the viewer waits for a broadcast to go on air', async () => {
+  const start = NOW / 1000 + 30 * 60;
+  const later = event(106, 'Practice 2', 'FOM_SESSION_11401', start);
+  later.metadata.contentSubtype = 'LIVE_EVENT';
+  Object.assign(later.metadata.emfAttributes, { sessionEndDate: String((start + 3600) * 1000), Meeting_Number: '19' });
+  let restarts = 0;
+  const app = await boot({ launcher: updateLauncher(() => restarts++), launcherResult: { releases: [{ version: '1.0.0' }] },
+    pages: { '/PAGE/1297': [{ layout: 'interactive_schedule', retrieveItems: { resultObj: { containers: [{ eventName: 'ALL', events: [later] }] } } }] } });
+  const pending = deferred(); app.context.Updates.check = () => pending.promise;
+  await app.press('UP'); await app.pick(/^Nicholas$/, ['RIGHT']); await app.pick(/^Version /, ['DOWN']);
+  await app.press('ENTER', 'BACK', 'BACK', 'BACK');
+  app.net.video = () => Promise.reject(Object.assign(new Error('Content is of type Pre-Live / Unavailable'),
+    { status: 404, data: { resultCode: 'KO', errorDescription: 'ACN_3001', message: 'Content is of type Pre-Live / Unavailable' } }));
+  await app.press('UP');
+  await app.pick(/^Schedule$/, ['RIGHT', 'LEFT']);
+  await app.pick(/^Round 19/, ['UP', 'DOWN']);
+  await app.advance(100);
+  await app.pick(/Practice 2/, ['DOWN', 'UP']);
+  await app.advance(100);
+  assert.ok(app.$('screen-feeds').classList.contains('waiting'), 'waiting for air');
+  pending.resolve({ current: '1.0.0', downloaded: '1.1.0', downloadedAt: NOW });
+  await app.advance(3000);
+  assert.equal(restarts, 0, 'not while waiting');
+  await app.press('BACK');
+  await app.advance(3000);
+  assert.equal(restarts, 1, 'once the viewer left the waiting page');
+});
+
 test('OK on a feed says F1 TV could not be reached when signing in again fails', async () => {
   const app = await boot();
   await app.pick(/^Race/);
@@ -5479,6 +5515,33 @@ test('a download completing during playback remains silent and applies when the 
   assert.ok(app.$('dialog').classList.contains('hidden')); assert.equal(restarts, 1);
 });
 
+test('a page that fails to load says so in plain words, never the error\'s text', async () => {
+  for (const [error, words] of [[new TypeError('Failed to fetch'), /internet connection/], [Object.assign(new Error('Stats unavailable (HTTP 502)'), { status: 502 }), /internet connection/],
+    [Object.assign(new Error('HTTP 400'), { status: 400 }), /Try again in a moment/]]) {
+    const app = await boot();
+    app.net.standings = () => Promise.reject(error);
+    await app.press('UP');
+    await app.pick(/^Standings$/, ['RIGHT']);
+    await app.advance(2000);
+    const shown = app.$('list-sub').textContent;
+    assert.match(shown, /^Could not load the standings\. /);
+    assert.match(shown, words);
+    assert.doesNotMatch(shown, /fetch|HTTP|Stats unavailable/, 'no technical text on the TV');
+  }
+});
+
+test('a TV that starts before its network tries again on the start screen, never the sign-in screen', async () => {
+  // It went to sign-in with "Startup problem: Failed to fetch" and a pairing code, also with a device key saved.
+  let fails = 2;
+  const app = await boot({ refreshConfig: () => (fails-- > 0 ? Promise.reject(new TypeError('Failed to fetch')) : Promise.resolve()) });
+  assert.match(app.$('start-status').textContent, /Can't reach F1 TV/);
+  assert.ok(app.$('screen-login').classList.contains('hidden'), 'not the sign-in screen');
+  await app.advance(2000);
+  await app.advance(4000);
+  assert.equal(app.screen(), 'browse');
+  assert.equal(app.$('start-status').textContent, '');
+});
+
 test('readiness precedes pending or failed startup network; synchronous boot errors never confirm', async () => {
   for (const failure of [false, true]) {
     let ready = 0, asked = false;
@@ -5487,7 +5550,10 @@ test('readiness precedes pending or failed startup network; synchronous boot err
       return failure ? Promise.reject(Error('offline')) : new Promise(() => {});
     } });
     assert.ok(asked); assert.equal(ready, 1);
-    if (failure) assert.match(app.$('login-status').textContent, /Startup problem: offline/);
+    if (failure) {
+      assert.match(app.$('login-status').textContent, /could not start/);
+      assert.doesNotMatch(app.$('login-status').textContent, /offline/, 'no technical text on the TV');
+    }
     else assert.ok(!app.$('screen-start').classList.contains('hidden'));
   }
   let ready = 0;

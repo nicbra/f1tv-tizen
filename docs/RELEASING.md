@@ -53,7 +53,7 @@ signing also fails if the secret is absent or does not match. `BUNDLE_KEY_ID` de
 For rotation, ship the new public key in a manually installed shell first and retain the old public
 key for rollback, then start signing with the new key.
 
-## Tag → staging TV → promote
+## Tag → test on a TV → promote
 
 Commit and push the intended changes, then tag a plain numeric version:
 
@@ -72,21 +72,22 @@ version is stamped into the package; `app/config.xml` stays `0.0.0` in the repos
 have a beta suffix: Tizen requires `x.y.z`. The install scripts must be on the default branch before
 releasing because the README commands download them from there.
 
-Assets: `F1TV.wgt`, `F1TV-staging.wgt`, each package's `.sha256`, `bundle-X.Y.Z.tar`, `bundle.json`,
-and `bundle.json.sig`. Both packages have the same bundle and shell payload; only the root
-`launcher-build.js` channel differs (Tizen package signature files necessarily differ too).
+Assets: `F1TV.wgt`, `F1TV.wgt.sha256`, `bundle-X.Y.Z.tar`, `bundle.json` and `bundle.json.sig`.
 The signature authenticates the exact UTF-8 manifest bytes, including its trailing newline.
 
-Install staging with `bash install.sh --staging` or `powershell -File install.ps1 -Staging`.
-Staging TVs consider both prereleases and full releases and take the newest compatible version.
-Stable TVs consider full releases only. Test on a staging TV, then run **Actions → Promote release →
-Run workflow**, input `v0.2.0`, or locally:
+A tag is published as a prerelease (a test version in the app). TVs take full releases only, unless
+Test versions is turned on in the app (account → Version, type 1 2 3 4 5): then they take the newest
+compatible prerelease or full release. `bash install.sh --staging` (`install.ps1 -Staging`) installs
+the newest release including prereleases once; the TV stays on full releases unless Test versions is
+on. Packages built for prereleases (`F1TV-staging.wgt`, until v1.2.1) take them whatever is chosen.
+Test on a TV with Test versions on, then run **Actions → Promote release → Run workflow**, input
+`v0.2.0`, or locally:
 
 ```sh
 GH_REPO=nicbra/f1tv-tizen scripts/promote-release.sh v0.2.0
 ```
 
-Promotion requires a published prerelease with all seven assets and marks it full/latest. It never
+Promotion requires a published prerelease with all five assets and marks it full/latest. It never
 rebuilds, re-signs or replaces assets. Stable TVs and default installers can then pick it up.
 
 A retry through **Build release → Run workflow**, input the tag, may replace assets only while the

@@ -83,6 +83,11 @@ test('F1\'s own refusals may be shown on the TV (forViewer), also inside a 200 a
     ['Not entitled', true]);
   assert.deepEqual(await shown(api(() => ({ status: 502, body: '<html>bad gateway</html>' })), (F) => F.http('https://f1tv.formula1.com/x')),
     ['HTTP 502', false]);
+  // F1's internal texts are no refusal: a 500's stream rule, a 400 (2026-12-02: they reached the screen).
+  assert.deepEqual(await shown(api(() => ({ status: 500, body: { message: 'Failed to evaluate stream rule' } })), (F) => F.http('https://f1tv.formula1.com/x')),
+    ['Failed to evaluate stream rule', false]);
+  assert.deepEqual(await shown(api(() => ({ status: 400, body: { message: 'Invalid request' } })), (F) => F.http('https://f1tv.formula1.com/x')),
+    ['Invalid request', false]);
   // PLAY answering 200 with F1's message and no stream, on every platform.
   assert.deepEqual(await shown(auth(api(() => ({ body: { message: 'Not available in your region' } }))), (F) => F.play('1000010403')),
     ['Not available in your region', true]);

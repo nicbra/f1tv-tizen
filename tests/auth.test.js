@@ -119,6 +119,23 @@ test('pair keeps polling through network errors', async () => {
   assert.ok(await Auth.pair(() => {}));
 });
 
+test('pair asks again for a code the network kept from coming, and says so meanwhile', async () => {
+  // It gave up at the first failure ("Could not get a code: Failed to fetch"): a TV whose Wi-Fi came late stayed there.
+  let failures = 2;
+  const ok = account();
+  const { Auth } = auth((path, body) => path.endsWith('Code') && failures-- > 0 ? { status: 503, body: {} } : ok(path, body));
+  const shown = [], trouble = [];
+  assert.ok(await Auth.pair((code) => shown.push(code), () => trouble.push(1)));
+  assert.equal(trouble.length, 2);
+  assert.deepEqual(shown, ['CODE1']);
+});
+
+test('pair stops on a refused status poll (F1\'s Fault, a 4xx) instead of polling for ever', async () => {
+  const { Auth } = auth((path) => path.endsWith('Code') ? { RendezvousCode: 'c', AuthenticationKey: 'k' }
+    : path.endsWith('Status') ? { Fault: { Code: 7, Message: 'Rendezvous code refused' } } : null);
+  await assert.rejects(Auth.pair(() => {}), /Rendezvous code refused/);
+});
+
 test('pair rejects with the account API fault message when no code can be made', async () => {
   const { Auth } = auth(() => ({ Fault: { Code: 1, Message: 'Device limit reached' } }));
   await assert.rejects(Auth.pair(() => {}), /Device limit reached/);

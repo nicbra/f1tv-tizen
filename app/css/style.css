@@ -77,6 +77,8 @@ html, body {
 .start-box .brand { position: absolute; left: 0; right: 0; bottom: 50%; margin-bottom: 118px; text-align: center; }
 .start-box .brand-logo { height: 72px; }
 .start-box .brand .brand-tv { font-size: 64px; }
+/* Said while the start waits for the network (app.js connect). */
+.start-status { position: absolute; left: 0; right: 0; top: 50%; margin-top: 110px; text-align: center; font-size: 28px; color: var(--muted); }
 
 /* Login */
 #screen-login { display: flex; align-items: center; justify-content: center; background: var(--bg); }

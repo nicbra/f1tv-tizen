@@ -442,10 +442,21 @@
       $('login-hint').textContent = 'Expired codes refresh automatically.';
       showQr(Auth.pairUrl(code));
       $('login-status').textContent = (reason ? reason + ' ' : '') + 'Waiting for confirmation…';
+    }, function () {
+      $('login-status').textContent = 'Can\'t reach F1 TV. Check the TV\'s internet connection. Trying again…';
     });
     loginJob.then(onToken).catch(function (e) {
-      $('login-status').textContent = 'Could not get a code: ' + e.message;
+      $('login-status').textContent = 'Could not get a sign-in code. ' + plainReason(e);
     });
+  }
+
+  /**
+   * Plain words after "Could not …" for a failed request: F1's own refusal where it wrote one for the viewer, else what
+   * the viewer can do. Never the error's own text (the cause goes to the diagnostics: api.js failed()).
+   */
+  function plainReason(e) {
+    if (e && e.forViewer && e.message) return String(e.message);
+    return networkTrouble(e) ? 'Check the TV\'s internet connection and try again.' : 'Try again in a moment.';
   }
 
   /**
@@ -479,7 +490,7 @@
       enterBrowse(function () { askDiagnosticsOnce(); });
     }).catch(function (e) {
       Auth.clear();
-      showLogin('Sign-in failed: ' + e.message);
+      showLogin('Sign-in failed. ' + plainReason(e));
     });
   }
 
@@ -606,7 +617,7 @@
     }).catch(function (e) {
       if (gone()) return;
       rails.innerHTML = '';
-      rails.appendChild(el('div', 'empty', 'Could not load: ' + e.message));
+      rails.appendChild(el('div', 'empty', 'Could not load this page. ' + plainReason(e)));
       buildBrowseGrid([], focus);
     });
   }
@@ -713,8 +724,9 @@
       var items = inner || (c.metadata && c.metadata.contentType ? [c] : []);
       var label = (c.metadata && (c.metadata.label || c.metadata.title)) || '';
       var tiles = items.map(toTile).filter(function (t) { return t && (t.contentId || t.uri); });
-      // F1's CMS names its top rail after the component ("Home Super Hero Carousel").
-      if (/^Home\s+Super\s+Hero\b/i.test(label)) label = 'Featured';
+      // F1's CMS names its top rail after the component: "Home Super Hero Carousel", since Qatar 2026 "Home Hero - All
+      // platforms Carousel QAT" (it showed on Home again, user 2026-12-03). Any such component name is "Featured".
+      if (/^Home\s+(?:Super\s+)?Hero\b|\bCarousel\b|\bAll\s+platforms\b/i.test(label)) label = 'Featured';
       if (tiles.length) out.push({ title: inner ? label : '', tiles: tiles });
     });
     // A page of bare items (no rails) becomes one rail.
@@ -1233,7 +1245,7 @@
     F1Api.pageByUri(seasonUri).then(function (containers) {
       if (seq !== navSeq) return;   // the viewer went back meanwhile
       showCalendar(F1Api.seasonFrom(containers));
-    }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the calendar: ' + e.message; });
+    }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the calendar. ' + plainReason(e); });
   }
 
   /** "2026 season": the season the menu lists (in January that can be the past year). */
@@ -1325,7 +1337,7 @@
       var sched = F1Api.scheduleFrom(containers);
       if (sched) learnSeries(mt, sched.events);
       showWeekend(mt, sched);
-    }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load: ' + e.message; });
+    }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load this page. ' + plainReason(e); });
   }
 
   /** A weekend list row's pill and live bar, as the broadcast stands now (drawn and redrawn by the weekend ticker). */
@@ -1505,7 +1517,7 @@
         };
         draw(focus || 0);
       })
-      .catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the standings: ' + e.message; });
+      .catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the standings. ' + plainReason(e); });
   }
 
   function openTeam(team, drivers, info, focus) {
@@ -1584,7 +1596,7 @@
         battle = { data: all[0], info: all[1], ds: all[2], cs: all[3], mode: mode, idx: all[0].rounds.length - 1 };
         drawBattle();
       })
-      .catch(function (e) { if (seq === navSeq) $('chart-sub').textContent = 'Could not load the season: ' + e.message; });
+      .catch(function (e) { if (seq === navSeq) $('chart-sub').textContent = 'Could not load the season. ' + plainReason(e); });
   }
 
   // Short labels for the chart's line ends and readout (jolpica constructor ids).
@@ -1808,7 +1820,7 @@
         onFocus: function (row) { chart.highlight(row && row.round); }
       }, focus || 0);
       chart.highlight(races.length ? races[races.length - 1].round : null);
-    }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the season: ' + e.message; });
+    }).catch(function (e) { if (seq === navSeq) $('list-sub').textContent = 'Could not load the season. ' + plainReason(e); });
   }
 
   /**
@@ -1864,6 +1876,8 @@
    */
   function applyDownloadedUpdate() {
     if (typeof Launcher === 'undefined' || !Launcher.updates || !launcherUiReady || applyingUpdate || screen === 'player' || dialog) return;
+    // Not under a viewer waiting for a broadcast to go on air (it would land on Home), nor while a video loads.
+    if (loadingFeed || (screen === 'feeds' && $('screen-feeds').classList.contains('waiting'))) return;
     var entry = document.activeElement, tag = entry && entry.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (entry && entry.isContentEditable)) return;
     var u = updateStatus;
@@ -5648,6 +5662,32 @@
   }
 
   /** Start-up's result for the diagnostics upload, with the time since the launch began. */
+  /*
+   * F1 TV's config and the sign-in at start, tried again while the network isn't there: a TV that woke before its Wi-Fi
+   * went to the sign-in screen with "Startup problem: Failed to fetch" and a pairing code, also with its device key
+   * saved, and only a restart got it out. Again after 2, 4, 8, 15, then every 30 s, saying so on the start screen.
+   */
+  var CONNECT_WAITS = [2000, 4000, 8000, 15000, 30000];
+  function connect(n) {
+    return F1Api.refreshConfig().then(function () { return ensureSession(); }).then(function (ok) {
+      $('start-status').textContent = '';
+      return ok;
+    }, function (e) {
+      if (!networkTrouble(e)) throw e;
+      diag('app.startup-waits', { error: e, attempt: n + 1 }, 'warn');
+      $('start-status').textContent = 'Can\'t reach F1 TV. Check the TV\'s internet connection. Trying again…';
+      return new Promise(function (resolve) { setTimeout(resolve, CONNECT_WAITS[Math.min(n, CONNECT_WAITS.length - 1)]); })
+        .then(function () { return connect(n + 1); });
+    });
+  }
+
+  /** The network's trouble, not an answer: offline, no answer (in time), or a server failure. */
+  function networkTrouble(e) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    var code = typeof Failure !== 'undefined' ? Failure.info(e).code : null;
+    return code === 'NETWORK_ERROR' || !!(e && e.timedOut);
+  }
+
   function diagStarted(outcome, noHome) {
     if (typeof DiagUpload === 'undefined') return;
     var t0 = 0;
@@ -5726,8 +5766,7 @@
     }
     Promise.resolve()
       .then(function () { launcherReady(); reportFailedStarts(); return Player.init($('video'), $('av-player')); })
-      .then(function () { return F1Api.refreshConfig(); })
-      .then(function () { return ensureSession(); })
+      .then(function () { return connect(0); })
       .then(function (ok) {
         // Sign-in has no time to Home.
         if (!ok) return F1Api.refreshLocation().then(function () { showLogin(); diagStarted('ok', true); });
@@ -5739,7 +5778,7 @@
       })
       .catch(function (e) {
         diag('app.startup-failed', { error: e }, 'error');
-        showLogin('Startup problem: ' + e.message);
+        showLogin('The app could not start. ' + plainReason(e));
         diagStarted('failed');
       });
   }

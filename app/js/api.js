@@ -120,8 +120,9 @@ var F1Api = (function () {
           var err = new Error(msg);
           err.status = res.status;
           err.data = data;
-          // F1's own message (an entitlement or region refusal) is written for the viewer; 'HTTP 403' isn't.
-          err.forViewer = msg !== 'HTTP ' + res.status;
+          // F1's own refusal (entitlement, region: 401/403/451) is written for the viewer; its other texts aren't (a 500's
+          // "Failed to evaluate stream rule", a 404's "Content is of type Pre-Live"), nor is 'HTTP 403'.
+          err.forViewer = msg !== 'HTTP ' + res.status && (res.status === 401 || res.status === 403 || res.status === 451);
           // An HTML 403 is CloudFront's per-IP block ("Request blocked"), not an F1 TV answer.
           var blocked = !json && (res.status === 429 || (res.status === 403 && /Request blocked/i.test(text)));
           diag('api.http', { url: url, status: res.status, message: msg, blocked: blocked });

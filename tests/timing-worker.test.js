@@ -989,3 +989,19 @@ test('markers: a live safety car is told as it comes, and its end when it goes i
   ws.onmessage({ data: frame({ type: 1, target: 'feed', arguments: ['Heartbeat', { Utc: iso(710) }, iso(710)] }) });
   assert.equal(w.messages.filter((m) => m.type === 'markers').length, count, 'told again without a change');
 });
+
+test('a replay archive without heartbeats or clock is "archive_unavailable"; other failures say what they are', async () => {
+  // Every error but HTTP, parse and network was "archive_unavailable", which hid what failed on two Tizen 5.5 TVs.
+  const empty = harness({ SessionInfo: stream(line(0, { Type: 'Race', Name: 'Test Grand Prix' })) });
+  empty.load();
+  const none = await empty.loaded();
+  assert.equal(none.type, 'error');
+  assert.equal(none.category, 'archive_unavailable');
+  // A missing feed (403 from storage) is still just missing; a refused archive (SessionInfo 403) is 'http'.
+  const missing = harness(base(), { LapCount: 403 });
+  missing.load();
+  assert.equal((await missing.loaded()).type, 'loaded');
+  const refused = harness(base(), { SessionInfo: 403, Heartbeat: 403, DriverList: 403 });
+  refused.load();
+  assert.equal((await refused.loaded()).category, 'http');
+});
