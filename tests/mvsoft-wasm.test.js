@@ -1,14 +1,14 @@
 'use strict';
-// MvSoftware's engine 'wasm' (our own decoder, one worker per small feed, js/mvsoft.js): which engine and size a start
-// gets, what the workers are told, and the fallback to Samsung's decoder.
+// MvSoftware (our own decoder, one worker per small feed, js/mvsoft.js): which size a start gets, what the workers
+// are told, and what a failure reports to the app.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
 const flush = async () => { for (let i = 0; i < 80; i++) await Promise.resolve(); };
 const ladder = (rows, fps) => rows.map((r) => `#EXT-X-STREAM-INF:RESOLUTION=${Math.round(r * 16 / 9)}x${r},CODECS="avc1.4d401f"` +
   (fps ? ',FRAME-RATE=' + fps : '') + `\n${r}.m3u8`).join('\n');
 
-function harness({ rows = [270, 288, 360, 540], fps = null, emss = true, position = 100, store = {}, simd = false } = {}) {
-  const events = [], workers = [], timers = new Map(), errors = [], shown = [];
+function harness({ rows = [270, 288, 360, 540], fps = null, masters = null, playlist = 'ok', position = 100, store = {}, simd = false } = {}) {
+  const events = [], workers = [], timers = new Map(), errors = [], failures = [], shown = [];
   let serial = 0, pos = position, canvas, paused = false;
   const parent = { insertBefore() {}, replaceChild(fresh, old) { canvas = fresh; fresh.parentNode = parent; } };
   function makeCanvas() {
@@ -22,14 +22,12 @@ function harness({ rows = [270, 288, 360, 540], fps = null, emss = true, positio
     postMessage(m) {
       this.sent.push(m);
       if (m.op === 'init' || m.start) queueMicrotask(() => this.onmessage({ data: { ready: true } }));
-      if (m.stop) queueMicrotask(() => this.onmessage({ data: { stopped: true } }));   // Samsung's path waits for it
     }
     terminate() { this.ended = true; events.push('terminate ' + this.name); }
   }
-  class Source { addVideoTrack() { return { trackId: 1, sessionId: 2 }; } open() { return Promise.resolve(); } destroy() {} }
   class MessageChannel { constructor() { this.port1 = { side: 1 }; this.port2 = { side: 2 }; } }
   const window = { WebAssembly: { validate: () => !!simd }, performance: { timeOrigin: 1000 }, OffscreenCanvas: function () {}, HTMLCanvasElement: function () {},
-    MessageChannel, Worker, tizentvwasm: emss ? { ElementaryMediaStreamSource: Source, SideThreadElementaryMediaTrack: { appendPacketAsync() {} } } : undefined };
+    MessageChannel, Worker };
   window.HTMLCanvasElement.prototype.transferControlToOffscreen = function () {};
   class MediaURL extends URL { static createObjectURL() { return 'blob:test'; } static revokeObjectURL() {} }
   const localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
@@ -38,31 +36,27 @@ function harness({ rows = [270, 288, 360, 540], fps = null, emss = true, positio
     Launcher: { file: (rel, done) => done(null, new TextEncoder().encode(/\.wasm$/.test(rel) ? rel : 'var TsDemux = {};')), worker: (n) => new Worker(n) },
     WebAssembly: { validate: () => !!simd },
     fetch: async (url, o) => {
-      // Samsung's path: the helper's stitch and its segments
-      if (o && o.method === 'POST') return { status: 201, text: async () => JSON.stringify({ segments: 300, visibleRows: 540, feedTag: { row: 544, values: [32, 96, 160] } }) };
-      if (/\.m4s$|init\.mp4$/.test(url)) return { ok: true, arrayBuffer: async () => new ArrayBuffer(1) };
-      return { ok: true, url, text: async () => /master/.test(url) ? ladder(rows, fps) : '#EXTINF:3.84,\ns.ts\n'.repeat(300) };
+      if (!/master/.test(url)) {
+        if (playlist === 'error') return { ok: false, status: 503, text: async () => 'gone' };
+        if (playlist === 'empty') return { ok: true, url, text: async () => '#EXTM3U\n' };
+      }
+      return { ok: true, url, text: async () => /master/.test(url) ? (masters ? masters[url] : ladder(rows, fps)) : '#EXTINF:3.84,\ns.ts\n'.repeat(300) };
     },
-    StreamProxy: { ensure: () => Promise.resolve() },
-    CmafDash: { videoTrack: () => ({ codec: 'avc1', extradata: [], width: 960, height: 560, timescale: 90000 }),
-      samples: () => [{ dts: 0, pts: 0.1, duration: 0.04, key: true, data: new Uint8Array(1) }] },
-    document: { createElement: () => ({ style: {}, set src(v) {}, play: () => Promise.resolve(), pause() {}, removeAttribute() {}, load() {}, remove() {} }) },
     setTimeout: (fn, ms) => { const id = ++serial; timers.set(id, { fn, ms, interval: false }); return id; },
     setInterval: (fn, ms) => { const id = ++serial; timers.set(id, { fn, ms, interval: true }); return id; },
-    clearInterval: (id) => timers.delete(id), Diag: { note: (kind, data) => events.push(kind + ' ' + JSON.stringify(data)) },
-    Player: { engineLost: (name) => events.push('lost ' + name) }
+    clearInterval: (id) => timers.delete(id), Diag: { note: (kind, data) => events.push(kind + ' ' + JSON.stringify(data)) }
   };
   ctx.TextEncoder = TextEncoder;
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/js/failure.js'), 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/js/mvsoft.js'), 'utf8'), ctx);
-  const opts = (n = 3) => {
-    const rects = Array.from({ length: n }, (_, k) => ({ left: 1280, top: k * 360, width: 640, height: 360 }));
-    return { streams: rects.map(() => ({ url: 'http://cdn/master.m3u8' })), rects, canvas,
-      clock: { position: () => pos, playing: () => !paused }, onError: (e) => errors.push(e.message), onShown: () => shown.push(1) };
+  const opts = (n = 3, place) => {
+    const rects = place ? [place] : Array.from({ length: n }, (_, k) => ({ left: 1280, top: k * 360, width: 640, height: 360 }));
+    return { streams: rects.map((_, k) => ({ url: masters ? Object.keys(masters)[k] : 'http://cdn/master.m3u8' })), rects, canvas,
+      clock: { position: () => pos, playing: () => !paused }, onError: (e) => { errors.push(e.message); failures.push(e); }, onShown: () => shown.push(1) };
   };
   const tick = (ms) => { perfNow += ms; for (const t of [...timers.values()]) if (t.interval && t.ms === ms) t.fn(); };
-  return { api: ctx.MvSoftware, opts, workers, events, errors, shown, tick, seek: (p) => { pos = p; }, pause: (v) => { paused = v; }, store, later: (ms) => { clockNow += ms; },
+  return { api: ctx.MvSoftware, opts, workers, events, errors, failures, shown, tick, seek: (p) => { pos = p; }, pause: (v) => { paused = v; }, store, later: (ms) => { clockNow += ms; },
     decoders: () => workers.filter((w) => w.name === 'js/mvdec-worker.js' && !w.ended),
     draw: () => workers.filter((w) => w.name === 'js/mvdraw-worker.js' && !w.ended)[0] };
 }
@@ -85,7 +79,6 @@ test('three small feeds: our decoder, one worker each, at 288p with B pictures u
   const draw = h.draw(), start = draw.sent.find((m) => m.start);
   assert.equal(start.ports.length, 3);
   assert.equal(JSON.stringify(start.rects[1].map((x) => +x.toFixed(3))), '[0,0.333,1,0.333]');
-  assert.ok(!h.events.some((e) => /^lost /.test(e)), 'the browser\'s MediaSource stays usable');
   assert.ok(h.events.some((e) => /mv\.h264\.start .*"rows":288.*"engine":"wasm".*"unfiltered":true/.test(e)), h.events.join('\n'));
 });
 
@@ -113,16 +106,20 @@ test('a TV with WebAssembly SIMD gets the SIMD build', async () => {
   assert.ok(h.events.some((e) => /"simd":true/.test(e)));
 });
 
-test('two small feeds get 288p; one goes to Samsung\'s decoder (ours only where Samsung\'s is missing)', async () => {
+test('two small feeds get 288p; one small feed (picture in picture) is decoded by ours too, at the size its budget allows', async () => {
   const two = harness();
   await two.api.start(two.opts(2));
   assert.ok(two.events.some((e) => /"rows":288/.test(e)), two.events.join('\n'));
+  // A 960x540 place: 540p needs 102,000 macroblocks a second, over the one-feed budget (46,000): the biggest rung within it.
   const one = harness();
-  one.api.start(one.opts(1)); await flush();   // (Samsung's path then waits for the big feed's clock)
-  assert.equal(one.api.status().engine, 'emss');
-  const alone = harness({ emss: false });
-  await alone.api.start(alone.opts(1));
-  assert.equal(alone.api.status().engine, 'wasm');
+  await one.api.start(one.opts(1, { left: 960, top: 540, width: 960, height: 540 }));
+  assert.equal(one.api.status().engine, 'wasm');
+  assert.equal(one.decoders().length, 1);
+  assert.ok(one.events.some((e) => /"feeds":1,"rows":360.*"engine":"wasm"/.test(e)), one.events.join('\n'));
+  // On a TV that learned less for one feed, a smaller rung.
+  const slow = harness({ store: { 'f1tv.mvbudget': JSON.stringify({ 1: { full: 29000 } }) } });
+  await slow.api.start(slow.opts(1, { left: 960, top: 540, width: 960, height: 540 }));
+  assert.ok(slow.events.some((e) => /"feeds":1,"rows":288/.test(e)), slow.events.join('\n'));
 });
 
 test('a 30 fps ladder (2018-2020) gets more lines: 360p for three small feeds (B unfiltered), 360p for two', async () => {
@@ -228,20 +225,43 @@ test('a feed whose segments don\'t load goes back to the app (it starts them aga
   assert.equal(h.api.status().engine, 'wasm');
 });
 
-test('a stream our decoder refuses plays on Samsung\'s this time; any other failure for the rest of the app run', async () => {
+test('a stream our decoder refuses is reported to the app as the video\'s (content), any other failure as the way\'s; no other decoder takes over', async () => {
   const h = harness();
   await h.api.start(h.opts(3));
   h.decoders()[1].onmessage({ data: { error: 'f1dec -2', unsupported: true } });
   await flush();
-  assert.equal(h.api.status().engine, 'emss');
-  assert.equal(h.errors.length, 0, 'no failure reported to the app');
-  await h.api.stop();
+  assert.equal(h.errors.length, 1);
+  assert.equal(h.failures[0].failure, 'content');
+  assert.equal(h.api.running(), false);
   await h.api.start(h.opts(3));
   assert.equal(h.api.status().engine, 'wasm', 'ours again for the next start');
   h.decoders()[0].onmessage({ data: { error: 'segment: HTTP 403' } });
   await flush();
-  assert.equal(h.api.status().engine, 'emss');
-  await h.api.stop();
-  h.api.start(h.opts(3)); await flush();
-  assert.equal(h.api.status().engine, 'emss', 'Samsung\'s until the app restarts');
+  assert.equal(h.errors.length, 2);
+  assert.equal(h.failures[1].failure, undefined, 'no cause given: recovery counts it against the way');
+  assert.equal(h.api.running(), false);
+});
+
+test('all small feeds get one size that every feed has', async () => {
+  const urls = ['http://cdn/a/master.m3u8', 'http://cdn/b/master.m3u8', 'http://cdn/c/master.m3u8'];
+  const h = harness({ masters: { [urls[0]]: ladder([270, 540]), [urls[1]]: ladder([270, 360]), [urls[2]]: ladder([270, 360, 540]) } });
+  await h.api.start(h.opts(3));
+  assert.ok(h.events.some((e) => /"rows":270/.test(e)), h.events.join('\n'));
+  const none = harness({ masters: { [urls[0]]: ladder([360]), [urls[1]]: ladder([540]), [urls[2]]: ladder([270, 360, 540]) } });
+  await none.api.start(none.opts(3));
+  assert.equal(none.failures.at(-1).diag.code, 'UNSUPPORTED');
+  assert.equal(none.failures.at(-1).failure, 'content');
+  assert.equal(none.decoders().length, 0);
+});
+
+test('a segment playlist that answers an error, or has no segments, is reported, with no worker started', async () => {
+  const bad = harness({ playlist: 'error' });
+  await bad.api.start(bad.opts(3));
+  assert.ok(bad.errors.some((m) => /segment playlist 503/.test(m)), String(bad.errors));
+  assert.equal(bad.failures[0].failure, 'transient');
+  assert.equal(bad.decoders().length, 0);
+  const empty = harness({ playlist: 'empty' });
+  await empty.api.start(empty.opts(3));
+  assert.ok(empty.errors.some((m) => /without segments/.test(m)), String(empty.errors));
+  assert.equal(empty.decoders().length, 0);
 });

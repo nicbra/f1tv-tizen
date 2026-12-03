@@ -229,7 +229,7 @@ const TIMING_INDEX = { Meetings: [{ Key: 1252, Sessions: [{ Key: 9658, Name: 'Qu
 // ---------- the app ----------
 
 async function boot(options = {}) {
-  // options.mvSoftware: this TV decodes the H.264 multiview's small feeds in software (Samsung's EMSS).
+  // options.mvSoftware: this TV decodes the H.264 multiview's small feeds in software (our own decoder).
   const mvSoft = { starts: [], stops: 0, places: [], supported: () => !!options.mvSoftware,
     start(o) { mvSoft.starts.push(o); return Promise.resolve(); }, stop() { mvSoft.stops++; return Promise.resolve(); },
     place(r) { mvSoft.places.push(r); }, running: () => false, status: () => null };
@@ -313,7 +313,7 @@ async function boot(options = {}) {
     // Which multiview pictures the TV decodes (all by default): (width, height, hdr) => boolean.
     hevcDecodes: (w, h, hdr) => (options.hevcDecodes ? options.hevcDecodes(w, h, hdr) : true),
     kind: 'shaka',   // or 'avplay': which engine the stub plays as, for a stream without a way (capsPath)
-    // Engines that can't play until the app restarts (player.js engineLost): AVPlay's hangs, Shaka after EMSS.
+    // Engines that can't play until the app restarts (player.js engineLost): AVPlay's hangs.
     lost: {},
     engineOpen: (name) => !player.lost[name],
     engineLost: (name) => { player.lost[name] = true; },
@@ -411,7 +411,7 @@ async function boot(options = {}) {
     ...(options.diag ? { Diag: options.diag } : {}),
     // js/combo.js: options.combo(list) answers a build (the combined master of a video's feeds).
     ...(options.combo ? { FeedCombo: { TAG: 100, feedOf: (t) => t.bandwidth % 100, build: async (list, o) => { combos.push({ list, o }); return options.combo(list, o); } } } : {}),
-    window: { addEventListener: (t, fn) => { windowListeners[t] = fn; }, localStorage },
+    window: { addEventListener: (t, fn) => { const prev = windowListeners[t]; windowListeners[t] = prev ? (...a) => { prev(...a); return fn(...a); } : fn; }, localStorage },
     localStorage,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval, clearInterval: clock.clearInterval,
     Date: clock.Date, Math, JSON, Promise, encodeURIComponent, decodeURIComponent, URL, Worker, fetch,
@@ -811,6 +811,23 @@ test('a load that never settles releases the queued feed after 30 seconds', asyn
   assert.equal(app.player.loads.at(-1).url, 'https://cdn/101/1033.m3u8');
 });
 
+test('a load that failed after its 30 seconds does not load its feed again over the queued one', async () => {
+  const app = await boot();
+  await app.pick(/^Race/);
+  await app.advance(100);
+  const held = deferred();
+  app.player.hold = held;
+  await app.press('ENTER');             // INTERNATIONAL: held inside the player
+  await app.press('CH_DOWN');           // F1 LIVE: queued
+  app.player.hold = null;
+  await app.advance(30000);             // F1 LIVE starts
+  assert.equal(app.player.loads.at(-1).url, 'https://cdn/101/1033.m3u8');
+  held.reject(new Error('network'));    // the old load fails late
+  await app.advance(5000);
+  assert.equal(app.player.loads.length, 2, 'nothing loaded again');
+  assert.equal(app.player.loads.at(-1).url, 'https://cdn/101/1033.m3u8');
+});
+
 test('a late load completion cannot release a newer load or its queued feed', async () => {
   for (const abandoned of [true, false]) {
     const app = await boot();
@@ -1015,49 +1032,6 @@ test('a multiview whose AVPlay hangs twice plays its big feed alone (Shaka still
   assert.equal(app.player.current.feed, 'INTERNATIONAL');
   // Not native 4K HDR or cbcs: AVPlay is stuck until the app restarts; the protected SDR plays on Shaka.
   assert.equal(app.player.current.capsPath, 'shaka:cenc');
-});
-
-test('with Shaka lost (after the H.264 multiview), a multiview whose AVPlay hangs twice tells the viewer to restart, no load on Shaka', async () => {
-  const hung = () => Object.assign(new Error('The video player did not start'), { code: 'PREPARE_TIMEOUT' });
-  const app = await premiumHdr({ play: premiumOffer });
-  app.player.kind = 'avplay';
-  app.player.lost.shaka = true;
-  await play(app, 'Race');
-  app.player.progress = true;
-  await app.advance(1000);
-  app.player.hold = deferred();
-  await app.press('UP');
-  await app.pick(/^Multiview/, ['UP']);
-  await app.pick(/^Big \+ 2$/, ['RIGHT']);
-  await app.pick(/^Show multiview/, ['DOWN']);
-  await app.advance(5000);
-  assert.ok(app.player.current.grid, 'the multiview is loading');
-  assert.equal(app.context.Ways.engine(app.player.current.capsPath), 'avplay');
-  const first = app.player.hold;
-  app.player.hold = deferred();
-  first.reject(hung());
-  await app.advance(500);
-  assert.match(app.toast(), /didn't start, trying again/);
-  await app.advance(5000);
-  const second = app.player.hold;
-  app.player.hold = null;
-  const loads = app.player.loads.length;
-  second.reject(hung());
-  await app.advance(5000);
-  assert.match(app.toast(), /Restart the app/);
-  assert.equal(app.player.loads.length, loads, 'nothing more opens: neither engine can play until the app restarts');
-});
-
-test('with neither engine able to play until the app restarts, a new video opens no player and the viewer is told to restart', async () => {
-  const app = await boot();
-  app.player.lost.avplay = true;
-  app.player.lost.shaka = true;
-  await app.pick(/^Race/);
-  await app.advance(100);
-  await app.pick(/^INTERNATIONAL/);
-  await app.advance(1000);
-  assert.match(app.toast(), /video player is stuck\. Restart the app/);
-  assert.equal(app.player.loads.length, 0);
 });
 
 test('after a hung start that recovered, a later hang gets its retry again', async () => {
@@ -1763,14 +1737,7 @@ test('changing a playing multiview rearranges it in place: no new load, feeds th
 
 test('OK on Show while that multiview is still being prepared waits for it', async () => {
   const app = await premiumHdr({ play: premiumOffer });
-  app.player.kind = 'avplay';
-  await play(app, 'Race');
-  await app.press('UP');
-  await app.pick(/^Multiview/, ['UP']);
-  await app.pick(/^Big \+ 2$/, ['RIGHT']);
-  await app.pick(/^Show multiview/, ['DOWN']);
-  await app.advance(3000);
-  app.player.current.grid.id = 'g1';
+  await playingBig3(app);
   let release;
   const held = new Promise((r) => { release = r; });
   const asked = [], plays = [];
@@ -1778,7 +1745,7 @@ test('OK on Show while that multiview is still being prepared waits for it', asy
   app.net.play = (id, channel) => { plays.push(channel); return premiumOffer(id, channel); };
   await app.press('UP');
   await app.pick(/^Multiview/, ['UP']);
-  await app.pick(/^Picture in picture ½$/, ['RIGHT']);
+  await app.pick(/^2×2$/, ['UP', 'LEFT', 'RIGHT']);
   await app.moveTo(/^Show this multiview/, ['DOWN']);   // starts preparing, which hangs on
   await app.advance(200);
   await app.press('ENTER');
@@ -1788,7 +1755,7 @@ test('OK on Show while that multiview is still being prepared waits for it', asy
   await app.advance(1000);
   assert.deepEqual(asked, [true, false]);
   assert.equal(plays.length, 0, 'no second set of offers');
-  assert.equal(app.player.current.grid.layout, 'pip');
+  assert.equal(app.player.current.grid.layout, 'grid2x2');
 });
 
 test('in a multiview, the timing data moves from the tower into the space the layout leaves free', async () => {
@@ -2110,6 +2077,27 @@ test('BACK from a video resumed at start-up shows Home with its rails, not Loadi
 });
 
 /** A Big + 2 multiview playing on AVPlay, with its grid id set as the player sets it. */
+/** The race with a fourth feed (an onboard), so one multiview can change to another of the same feeds. */
+function fourFeeds(app) {
+  const ham = { title: 'HAM', identifier: 'OBC', type: 'obc', channelId: 1044, racingNumber: 44, teamName: 'Ferrari', hex: '#E8002D',
+    driverFirstName: 'Lewis', driverLastName: 'Hamilton', playbackUrl: 'CONTENT/PLAY?channelId=1044&contentId=101' };
+  app.net.video = (id) => Promise.resolve({ metadata: Object.assign(JSON.parse(JSON.stringify(VIDEOS[id])), { additionalStreams: feeds.concat([ham]) }) });
+}
+
+/** Big + 3 playing (four feeds). */
+async function playingBig3(app) {
+  fourFeeds(app);
+  app.player.kind = 'avplay';
+  await play(app, 'Race');
+  await app.press('UP');
+  await app.pick(/^Multiview/, ['UP']);
+  await app.pick(/^Big \+ 3$/, ['RIGHT', 'DOWN', 'LEFT']);
+  await app.pick(/^Show multiview/, ['DOWN']);
+  await app.advance(3000);
+  app.player.current.grid.id = 'g1';
+  return app.player.current.grid;
+}
+
 async function playingBig2(app) {
   app.player.kind = 'avplay';
   await play(app, 'Race');
@@ -2122,9 +2110,25 @@ async function playingBig2(app) {
   return app.player.current.grid;
 }
 
+test('a tiled (HEVC) multiview offers no picture in picture: the big feed would smear around the inset; H.264 keeps it', async () => {
+  const app = await premiumHdr({ play: premiumOffer });
+  await play(app, 'Race');
+  await app.press('UP');
+  await app.pick(/^Multiview/, ['UP']);
+  assert.match(app.$('panel-list').textContent, /Big \+ 2/);
+  assert.doesNotMatch(app.$('panel-list').textContent, /Picture in picture/);
+  const h264 = await premiumHdr({ heights: () => [], mvSoftware: true });
+  await play(h264, 'Race');
+  h264.net.play = (id, channel) => Promise.resolve({ url: 'https://cdn/' + id + '/' + (channel || 'main') + '.m3u8', streamType: 'HLS' });
+  await h264.press('UP');
+  await h264.pick(/^Multiview/, ['UP']);
+  assert.match(h264.$('panel-list').textContent, /Picture in picture ½/);
+});
+
 test('subtitles in picture in picture keep the usual place, as with one feed', async () => {
   for (const name of ['Picture in picture ½', 'Picture in picture ⅓']) {
-    const app = await premiumHdr({ play: premiumOffer, settings: { subtitles: 'eng' } });
+    const app = await premiumHdr({ heights: () => [], mvSoftware: true, settings: { subtitles: 'eng' } });
+    app.net.play = (id, channel) => Promise.resolve({ url: 'https://cdn/' + id + '/' + (channel || 'main') + '.m3u8', streamType: 'HLS' });
     app.player.kind = 'avplay';
     await play(app, 'Race');
     await app.press('UP');
@@ -2142,12 +2146,12 @@ test('subtitles in picture in picture keep the usual place, as with one feed', a
 
 test('a failed rearrangement does not bring the viewer back to the player after they left', async () => {
   const app = await premiumHdr({ play: premiumOffer });
-  await playingBig2(app);
+  await playingBig3(app);
   let fail;
   app.context.StreamProxy = { regrid: (s, list, layout, at, prepareOnly) => (prepareOnly ? Promise.resolve(null) : new Promise((r, f) => { fail = f; })) };
   await app.press('UP');
   await app.pick(/^Multiview/, ['UP']);
-  await app.pick(/^Picture in picture ½$/, ['RIGHT']);
+  await app.pick(/^2×2$/, ['UP', 'LEFT', 'RIGHT']);
   await app.pick(/^Show this multiview/, ['DOWN']);
   await app.advance(500);
   const loads = app.player.loads.length;
@@ -2162,19 +2166,19 @@ test('a failed rearrangement does not bring the viewer back to the player after 
 
 test('a multiview without the feed the sound comes from loads anew, so the sound follows the new big feed', async () => {
   const app = await premiumHdr({ play: premiumOffer });
-  const grid = await playingBig2(app);
+  const grid = await playingBig3(app);
   const asked = [];
   app.context.StreamProxy = { regrid: async (s, list, layout, at, prepareOnly) => { asked.push(!!prepareOnly); return prepareOnly ? null : {}; } };
   const soundFrom = app.$('panel-list') && grid.audio;
   const loads = app.player.loads.length;
   await app.press('UP');
   await app.pick(/^Multiview/, ['UP']);
-  await app.pick(/^Picture in picture ½$/, ['RIGHT']);
-  // The big place (the feed the sound comes from) gets the feed that Picture in picture leaves out.
+  await app.pick(/^Big \+ 2$/, ['LEFT', 'UP', 'RIGHT']);
+  // The big place (the feed the sound comes from) gets the feed that Big + 2 leaves out.
   const places = () => app.$('panel-list').children.find((e) => /mv-preview/.test(e.className)).children[0].children.map((c) => c.textContent);
   const shown = places();
   await app.press('ENTER');
-  const other = app.$('panel-list').children.map((e) => e.textContent).find((t) => !/in multiview/.test(t) && !shown.includes(t.replace(/^\d+/, '')) && /^(INTERNATIONAL|F1 LIVE|1VER)/.test(t));
+  const other = app.$('panel-list').children.map((e) => e.textContent).find((t) => !/in multiview/.test(t) && !shown.includes(t.replace(/^\d+/, '')) && /^(INTERNATIONAL|F1 LIVE|1VER|44HAM)/.test(t));
   await app.pick(new RegExp('^' + other.slice(0, 5).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), ['DOWN', 'UP']);
   await app.pick(/^Show this multiview/, ['DOWN']);
   await app.advance(3000);
@@ -2607,26 +2611,23 @@ test('a multiview from F1\'s player_tm answer: no PLAY request per feed, the hel
   assert.equal(app.player.current.onboardSound, true);
 });
 
-test('player_tm multiview: layouts that cover part of a feed, and a failed one, play the usual way', async () => {
+test('player_tm multiview: a layout the helper refuses plays the usual way, and this video does not try again', async () => {
   const asked = [], grids = [];
   let fail = true;
   const app = await premiumHdr({ play: tmOffers(asked), tm: TM, tmGrid: tmGridOf(grids, () => fail) });
+  fourFeeds(app);
   await play(app, 'Race');
   await app.advance(1000);
-  // Picture in picture: F1's tiles aren't motion-constrained, the covered feed would smear: today's route.
-  await showLayout(app, /^Picture in picture ½$/);
-  assert.equal(grids.length, 0);
-  assert.equal(app.player.current.grid.engine, 'hevc');
   // Big + 2: the helper refuses it, so the same multiview plays the usual way, and this video doesn't try again.
-  await showLayout(app, /^Big \+ 2$/, ['LEFT']);
+  await showLayout(app, /^Big \+ 2$/, ['RIGHT', 'DOWN', 'LEFT']);
   await app.advance(3000);
   assert.equal(grids.length, 1);
   assert.equal(app.player.current.grid.layout, 'side2');
   assert.equal(app.player.current.grid.engine, 'hevc');
   fail = false;
-  await showLayout(app, /^Picture in picture ½$/);
-  await showLayout(app, /^Big \+ 2$/, ['LEFT']);
+  await showLayout(app, /^Big \+ 3$/, ['RIGHT', 'DOWN', 'LEFT', 'UP']);
   assert.equal(grids.length, 1, 'not again for this video');
+  assert.equal(app.player.current.grid.engine, 'hevc');
 });
 
 test('a player_tm multiview that never plays: the same multiview the usual way, and Caps learns it', async () => {
@@ -2970,13 +2971,13 @@ test('the multiview page shows only the layouts the TV decodes and the offer has
     await app.pick(/^Multiview/, ['UP']);
     return app.$('panel-list').children[1].children.map((t) => t.children.find((c) => /mv-name/.test(c.className)).textContent);
   };
-  // This race has three feeds: Big + 2 and the pictures in picture.
-  assert.deepEqual(await layoutsShown({}), ['One feed', 'Big + 2', 'Picture in picture ½', 'Picture in picture ⅓', 'Picture in picture ¼']);
+  // This race has three feeds: Big + 2 (no picture in picture in a tiled picture: it smears).
+  assert.deepEqual(await layoutsShown({}), ['One feed', 'Big + 2']);
   // An SDR offer (HEVC to 1080p): no layout with a 1620p or 2160p feed.
-  assert.deepEqual(await layoutsShown({ heights: () => [270, 360, 540, 720, 1080] }), ['One feed', 'Big + 2', 'Picture in picture ½']);
-  // A TV that decodes HEVC to 1920 wide: what fits in 1920x1080.
+  assert.deepEqual(await layoutsShown({ heights: () => [270, 360, 540, 720, 1080] }), ['One feed', 'Big + 2']);
+  // A TV that decodes HEVC only as large as Big + 2's picture (2880 wide): that one.
   const asked = [];
-  assert.deepEqual(await layoutsShown({ hevcDecodes: (w, h, hdr) => { asked.push(hdr); return w <= 1920; } }), ['One feed', 'Picture in picture ½']);
+  assert.deepEqual(await layoutsShown({ hevcDecodes: (w, h, hdr) => { asked.push(hdr); return w <= 2880; } }), ['One feed', 'Big + 2']);
   assert.ok(asked.length && asked.every((hdr) => hdr === false), 'the playing stream is SDR: the SDR picture is asked about');
 });
 
@@ -4863,6 +4864,31 @@ test('a video that never starts on any way says so (it used to leave a black scr
   assert.equal(app.player.loads.length, 2, 'no more tries: both ways failed for this video');
   await app.advance(60000);
   assert.equal(app.player.loads.length, 2);
+});
+
+test('a start that ended after an exception of the app\'s own is not held against the way on this TV', async () => {
+  // UN55MU6100 (2026-11-29): our play() bug threw in a timer, the start watch blamed the way, and the TV lost its way.
+  const app = await boot({ play: f1Like('unprotected') });
+  await play(app, 'Race');
+  const first = app.player.current.capsPath;
+  app.player.progress = false;
+  app.windowListeners.error({ message: 'v.play(...).catch is not a function', error: { name: 'TypeError' }, filename: 'js/player.js', lineno: 670 });
+  await app.advance(15500);
+  assert.match(app.toast(), /didn't start/);
+  assert.notEqual(app.player.current.capsPath, first, 'the next way plays');
+  assert.ok(!(app.context.Caps.report().paths[first] || {}).failed, 'nothing held against ' + first);
+});
+
+test('clear video on AVPlay keeps no crash heartbeat (a power cut there counted as a crash); protected video does', async () => {
+  const app = await boot({ play: f1Like('unprotected') });
+  await play(app, 'Race');
+  app.player.progress = false;
+  await app.advance(15500);
+  assert.equal(app.player.current.capsPath, 'avplay:clear');
+  app.player.progress = true;
+  await app.advance(3000);
+  assert.ok(app.context.Caps.report().paths['avplay:clear'].ok >= 1, 'it plays');
+  assert.equal(app.context.Caps.report().playing, undefined);
 });
 
 test('retries end: however F1 answers, a chain of failures stops after a few tries with a message', async () => {

@@ -13,19 +13,6 @@ const REPLAY = { url: 'https://ott-video-cf.formula1.com/v2/x/vod/index.mpd', li
   licenseHeaders: {}, live: false, multiFeed: false, info: { dynamic: false, windowStart: 0, windowEnd: 6163, epochAtZero: 1792867000, segDur: 5.76 } };
 const names = (av) => av.calls.map((c) => c[0]);
 
-test('with Shaka lost before a page reload, the player starts without setting up a MediaSource (it never opens); otherwise as usual', async () => {
-  const kept = { 'f1tv.engines.lost': JSON.stringify({ shaka: true }) };
-  const sessionStorage = { getItem: (k) => (k in kept ? kept[k] : null), setItem: (k, v) => { kept[k] = String(v); } };
-  const lost = await Promise.race([player(fakeAvPlay(), {}, null, { sessionStorage, mseGone: true }),
-    new Promise((ok) => setTimeout(() => ok(null), 500))]);
-  assert.ok(lost, 'Player.init finished');
-  assert.deepEqual(lost.context.attaches, [false, false]);
-  assert.equal(lost.engineOpen('shaka'), false);
-  assert.equal(lost.engineOpen('avplay'), true);
-  const usual = await player(fakeAvPlay(), {}, null, { sessionStorage: { getItem: () => null, setItem() {} } });
-  assert.deepEqual(usual.context.attaches, [true, true]);
-});
-
 test('encrypted DASH plays on AVPlay through the stream helper, with the preferred commentary', async () => {
   const av = fakeAvPlay();
   const P = await player(av, { 'f1tv.settings': JSON.stringify({ audio: 'deu' }) });
@@ -123,6 +110,170 @@ test("Shaka ignores the MPD's minBufferTime (F1's PT30S held live starts at play
   assert.equal(P.engineName(), 'shaka');
   assert.equal(P.configs.at(-1).manifest.dash.ignoreMinBufferTime, true);
   assert.ok(P.configs.at(-1).streaming.rebufferingGoal <= 2);
+});
+
+test('Shaka never downloads a segment to look for captions a master does not declare (every F1 master but 2018-2020)', async () => {
+  const P = await player(fakeAvPlay(), undefined, () => Promise.resolve());
+  P.videos.forEach((v) => { v.play = () => Promise.resolve(); v.paused = false; });
+  await P.load({ url: 'https://cdn/tm.m3u8', hlsAes: true, hdr: true, licenseUrl: '', multiFeed: true, live: true, info: { dynamic: true } }, null);
+  assert.equal(P.configs.at(-1).manifest.hls.disableClosedCaptionsDetection, true);
+});
+
+test('a live start at the live point begins at its first segment\'s start; a named moment, a replay, a seek or a far range keep theirs', async () => {
+  // Live Qatar 2026, player_tm 2160p: Shaka's start seek to 1497.118 while its first segment (from 1491.839) was
+  // still going in.
+  const LIVE_TM = { url: 'https://cdn/tm.m3u8', hlsAes: true, hdr: true, licenseUrl: '', multiFeed: true, live: true, info: { dynamic: true } };
+  for (const [name, stream, start, live, from, viewerSeek, want] of [
+    ['live point', LIVE_TM, null, true, 1491.839, false, 1491.859],
+    ['named moment', LIVE_TM, 1497.118, true, 1491.839, false, 1497.118],
+    ['replay', Object.assign({}, LIVE_TM, { live: false, info: { dynamic: false } }), null, false, 1491.839, false, 1497.118],
+    ['Shaka says not live', LIVE_TM, null, false, 1491.839, false, 1497.118],
+    ['range too far back', LIVE_TM, null, true, 1480, false, 1497.118],
+    ['viewer seek first', LIVE_TM, null, true, 1491.839, true, 1497.118]]) {
+    const P = await player(fakeAvPlay(), undefined, () => Promise.resolve(),
+      { live, buffered: { video: [{ start: from, end: from + 0.2 }], audio: [{ start: from, end: from + 11.5 }] } });
+    P.forceEngine = 'shaka';
+    const v = P.videos[0];
+    Object.assign(v, { readyState: 1, paused: false, currentTime: 0, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+    await P.load(stream, start);
+    if (viewerSeek) P.seekTo(1497.118);
+    v.currentTime = 1497.118;   // Shaka's start seek, at loadedmetadata
+    v.fire('seeking');
+    assert.ok(Math.abs(v.currentTime - want) < 1e-6, name + ': ' + v.currentTime);
+    v.currentTime = 1500;       // a later seek is the viewer's
+    v.fire('seeking');
+    assert.equal(v.currentTime, 1500, name + ': once');
+  }
+});
+
+test('a live feed switch made at LIVE begins at its first segment\'s start too; one at a moment keeps it', async () => {
+  for (const [start, want] of [[null, 1491.859], [1497.118, 1497.118]]) {
+    const P = await player(fakeAvPlay(), undefined, () => Promise.resolve(), { live: true, buffered: { video: [{ start: 1491.839, end: 1492.1 }] },
+      setTimeout: (fn, ms) => (ms < 500 ? setTimeout(fn, 0) : 0) });
+    P.forceEngine = 'shaka';
+    const [a, b] = P.videos;
+    videoFake(a, () => 30);
+    videoFake(b, () => 0);   // the incoming feed's own MediaSource: no frame of it yet
+    const live = Object.assign({}, FEED, { live: true, info: { dynamic: true } });
+    await P.load(live, null);
+    P.videos[0].currentTime = 1490;
+    P.switchTo(Object.assign({}, live, { url: live.url.replace('x', 'y') }), start).catch(() => {});
+    await new Promise(setImmediate);
+    b.currentTime = 1497.118;
+    b.fire('seeking');
+    assert.ok(Math.abs(b.currentTime - want) < 1e-6, String(b.currentTime));
+  }
+});
+
+test('a live start whose start seek comes before any video data (an init segment) still begins at its segment start', async () => {
+  const timers = [];
+  const ctx = { live: true, buffered: { video: [] } };
+  const P = await player(fakeAvPlay(), undefined, () => Promise.resolve(),
+    Object.assign(ctx, { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {} }));
+  P.forceEngine = 'shaka';
+  const v = P.videos[0];
+  Object.assign(v, { readyState: 1, paused: false, currentTime: 0, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+  await P.load({ url: 'https://cdn/live.mpd', cenc: true, licenseUrl: 'https://lic', multiFeed: true, live: true, info: { dynamic: true } }, null);
+  v.currentTime = 1497.118;
+  v.fire('seeking');
+  const run = () => { const t = timers.filter((x) => x.ms === 100 && !x.ran); t.forEach((x) => { x.ran = true; x.fn(); }); };
+  run(); run();
+  assert.equal(v.currentTime, 1497.118, 'no video yet');
+  P.context.buffered = { video: [{ start: 1491.839, end: 1492.5 }] };
+  run();
+  assert.ok(Math.abs(v.currentTime - 1491.859) < 1e-6, String(v.currentTime));
+});
+
+test('a live start waiting for its first video data gives up on another seek, on unload, and snaps on a reused element', async () => {
+  const setup = async (frames) => {
+    const timers = [];
+    const P = await player(fakeAvPlay(), undefined, () => Promise.resolve(),
+      { live: true, buffered: { video: [] }, setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {} });
+    P.forceEngine = 'shaka';
+    const v = P.videos[0];
+    Object.assign(v, { readyState: 1, paused: false, currentTime: 0, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) });
+    await P.load({ url: 'https://cdn/live.mpd', cenc: true, licenseUrl: 'https://lic', multiFeed: true, live: true, info: { dynamic: true } }, null);
+    v.currentTime = 1497.118;
+    v.fire('seeking');   // Shaka's start seek, before any video data
+    const run = () => timers.filter((x) => x.ms === 100 && !x.ran).forEach((x) => { x.ran = true; x.fn(); });
+    const data = () => { P.context.buffered = { video: [{ start: 1491.839, end: 1492.5 }] }; };
+    return { P, v, run, data };
+  };
+  // Another seek meanwhile (even a small one): no snap.
+  let t = await setup(0);
+  t.v.currentTime = 1497.14;
+  t.v.fire('seeking');
+  t.data(); t.run();
+  assert.equal(t.v.currentTime, 1497.14);
+  // Unloaded meanwhile: no snap.
+  t = await setup(0);
+  await t.P.unload();
+  t.data(); t.run();
+  assert.equal(t.v.currentTime, 1497.118);
+  // A frame count carried over from the element's last video (200, unchanged): still this load's start seek.
+  t = await setup(200);
+  t.data(); t.run();
+  assert.ok(Math.abs(t.v.currentTime - 1491.859) < 1e-6, String(t.v.currentTime));
+});
+
+test('a live start with no start seek of Shaka\'s (already there) never rewinds a later automatic seek', async () => {
+  let frames = 0;
+  const P = await player(fakeAvPlay(), undefined, () => Promise.resolve(), { live: true, buffered: { video: [{ start: 0, end: 8 }] } });
+  P.forceEngine = 'shaka';
+  const v = P.videos[0];
+  Object.assign(v, { readyState: 4, paused: false, currentTime: 0, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) });
+  await P.load({ url: 'https://cdn/tm.m3u8', hlsAes: true, hdr: true, licenseUrl: '', multiFeed: true, live: true, info: { dynamic: true } }, null);
+  frames = 150;              // it plays from 0 (a short live window): no seek of Shaka's
+  v.currentTime = 3.1;       // a gap jump 3 s in
+  v.fire('seeking');
+  assert.equal(v.currentTime, 3.1);
+  // Also disarmed by 'playing' itself.
+  frames = 0;
+  const Q = await player(fakeAvPlay(), undefined, () => Promise.resolve(), { live: true, buffered: { video: [{ start: 0, end: 8 }] } });
+  Q.forceEngine = 'shaka';
+  const w = Q.videos[0];
+  Object.assign(w, { readyState: 4, paused: false, currentTime: 0, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+  await Q.load({ url: 'https://cdn/tm.m3u8', hlsAes: true, hdr: true, licenseUrl: '', multiFeed: true, live: true, info: { dynamic: true } }, null);
+  w.fire('playing');
+  w.currentTime = 3.1;
+  w.fire('seeking');
+  assert.equal(w.currentTime, 3.1);
+});
+
+test('a seeking start at readyState 4 still gets its decode-ahead before it counts as frozen', async () => {
+  let loads = 0;
+  const timers = [];
+  const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
+    { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return 0; } });
+  P.forceEngine = 'shaka';
+  Object.assign(P.videos[0], { readyState: 4, seeking: true, paused: false, currentTime: 724.1, play: () => Promise.resolve(),
+    buffered: { length: 1, start: () => 720, end: () => 737 }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+  await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, info: { dynamic: false } }, 724.1);
+  const run = freezeChecks(timers);
+  run(4500);
+  await new Promise(setImmediate);
+  assert.equal(loads, 1, '4.1 s of decode-ahead');
+  run(5000);
+  await new Promise(setImmediate);
+  assert.equal(loads, 2);
+});
+
+test('a licence that comes while the load is still under way counts', async () => {
+  let loads = 0, done;
+  const timers = [];
+  const P = await player(fakeAvPlay(), undefined, () => { loads++; return loads > 1 ? Promise.resolve() : new Promise((r) => { done = r; }); },
+    { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return 0; } });
+  P.forceEngine = 'shaka';
+  Object.assign(P.videos[0], { readyState: 1, seeking: true, currentTime: 720.3, play: () => Promise.resolve(),
+    buffered: { length: 1, start: () => 720, end: () => 737 }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+  const loading = P.load({ url: 'https://cdn/sdr.mpd', licenseUrl: 'https://lic', multiFeed: true, cenc: true, info: { dynamic: false } }, 720.3);
+  await new Promise(setImmediate);
+  P.context.shakaPlayers[0].listeners.drmsessionupdate();   // during the load
+  done();
+  await loading;
+  freezeChecks(timers)(2000);
+  await new Promise(setImmediate);
+  assert.equal(loads, 2);
 });
 
 test('Shaka prefers 5.1 audio where the offer has it (F1 shows: AC-3 beside AAC) and tells what plays', async () => {
@@ -329,6 +480,60 @@ test('the outgoing Shaka feed reaching its end during a feed switch does not end
   await new Promise((r) => setImmediate(r));
   P.videos[0].fire('ended');
   assert.equal(ended, 0);
+});
+
+test('a native exception from AVPlay while it opens is AVPlay\'s, never taken for the app\'s own (Codex review)', async () => {
+  const av = fakeAvPlay();
+  av.open = () => { throw new TypeError('native'); };
+  const P = await player(av);
+  const e = await P.load({ url: 'https://ott-video-fer-cf.formula1.com/x/index.m3u8', licenseUrl: '', info: { dynamic: false } }, null).then(() => null, (x) => x);
+  assert.ok(e, 'the load fails');
+  assert.equal(e.diag && e.diag.code, 'AVPLAY_ERROR');
+});
+
+test('an AVPlay start whose play() throws fails its load instead of hanging (no watchdog left after prepare)', async () => {
+  const av = fakeAvPlay();
+  av.play = () => { throw Object.assign(new Error('bad state'), { name: 'InvalidStateError' }); };
+  const P = await player(av);
+  const outcome = await Promise.race([
+    P.load({ url: 'https://ott-video-fer-cf.formula1.com/x/index.m3u8', licenseUrl: '', info: { dynamic: false } }, null).then(() => 'played', (e) => 'failed: ' + e.message),
+    new Promise((r) => setTimeout(() => r('still pending'), 1000))]);
+  assert.match(outcome, /^failed: Could not start stream/);
+});
+
+test('a licence download that fails after its stream was left does not fail the stream playing now', async () => {
+  let failLicence;
+  const av = fakeAvPlay();
+  const P = await player(av, undefined, () => Promise.resolve(), { atob, btoa,
+    fetch: async (url) => (url === 'https://lic/a' ? new Promise((resolve, reject) => { failLicence = reject; }) : { ok: true, text: async () => '', json: async () => ({}) })
+  });
+  const errors = [];
+  P.on('error', (e) => errors.push(String(e)));
+  await P.load({ url: 'https://cdn/a.m3u8', licenseUrl: 'https://lic/a', info: { dynamic: false } }, null).catch(() => {});
+  av.listener.ondrmevent('WIDEVINE', { name: 'Challenge', challenge: '', session_id: 's' });
+  await P.unload();
+  await P.load({ url: 'https://cdn/b.m3u8', licenseUrl: '', info: { dynamic: false } }, null);
+  failLicence(new Error('network'));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(errors, []);
+});
+
+test('a feed switch cancelled by BACK no longer hides the end of the next video', async () => {
+  let loads = 0;
+  // The switch's load stays pending; the viewer leaves; the next video then plays to its end.
+  const P = await player(fakeAvPlay(), undefined, () => (++loads === 2 ? new Promise(() => {}) : Promise.resolve()));
+  let ended = 0;
+  P.on('ended', () => ended++);
+  P.forceEngine = 'shaka';
+  const feed = { url: 'https://ott-video-fer-cf.formula1.com/x/index.m3u8', licenseUrl: '', multiFeed: true, info: { dynamic: false } };
+  P.videos[0].play = P.videos[1].play = () => Promise.resolve();
+  await P.load(feed, null);
+  P.switchTo(Object.assign({}, feed, { url: feed.url.replace('x', 'y') }), null).catch(() => {});
+  await new Promise((r) => setImmediate(r));
+  await P.unload();
+  await P.load(Object.assign({}, feed, { url: feed.url.replace('x', 'z') }), null);
+  P.videos[0].fire('ended');
+  assert.equal(ended, 1);
 });
 
 test('a Shaka unload that never finishes holds the next load for 10 s at most', async () => {
@@ -583,6 +788,20 @@ test('a multiview gets 20 s to prepare, other streams 30 s', async () => {
   }
 });
 
+/** Runs player.js's freeze checks (reloadIfFrozen: one every 500 ms after the load) until `ms` since the load. */
+const freezeChecks = (timers) => {
+  let at = 0;
+  return (ms) => {
+    while (at < ms) {
+      const t = timers.find((x) => x.ms === 500 && !x.ran);
+      if (!t) return;
+      t.ran = true;
+      at += 500;
+      t.fn();
+    }
+  };
+};
+
 test('an HDR video frozen on its first frame is loaded once more; one that plays is left alone', async () => {
   for (const [frames, hdr, reloads] of [[0, true, 1], [25, true, 0], [0, false, 0]]) {
     let loads = 0;
@@ -592,16 +811,16 @@ test('an HDR video frozen on its first frame is loaded once more; one that plays
     P.forceEngine = 'shaka';
     Object.assign(P.videos[0], { readyState: 4, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) });
     await P.load({ url: 'https://cdn/hdr.m3u8', licenseUrl: '', multiFeed: true, hdr, info: { dynamic: false } }, 30);
-    const check = timers.find((t) => t.ms === 5000);
-    assert.equal(!!check, hdr);
-    if (check) check.fn();
+    assert.equal(timers.some((t) => t.ms === 500), hdr);
+    freezeChecks(timers)(5000);
     await new Promise(setImmediate);
     assert.equal(loads, 1 + reloads);
   }
 });
 
-test('a start with seconds of data, ready and playing but without a frame, is loaded again once seen at two checks', async () => {
-  for (const [ahead, paused, readyState, gap] of [[6, false, 4, false], [2, false, 4, false], [6, true, 4, false], [6, false, 3, false], [6, false, 4, true]]) {
+test('a start with seconds of data, ready and playing but without a frame, is loaded again once frozen for 1.5 s; the rest at 5 s', async () => {
+  for (const [ahead, paused, readyState, gap, at] of [[6, false, 4, false, 2000], [2, false, 4, false, 5000], [6, true, 4, false, 5000],
+    [6, false, 3, false, 5000], [6, false, 4, true, 5000]]) {
     let loads = 0;
     const timers = [];
     const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
@@ -613,21 +832,21 @@ test('a start with seconds of data, ready and playing but without a frame, is lo
       getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
     const before = Date.now();
     await P.load({ url: 'https://cdn/hdr.m3u8', licenseUrl: '', multiFeed: true, hdr: true, info: { dynamic: false } }, 30);
-    timers.find((t) => t.ms === 2500).fn();
+    const run = freezeChecks(timers);
+    run(at - 500);
     await new Promise(setImmediate);
-    assert.equal(loads, 1, 'one check is not enough: the data may just have come');
-    // At 5 s: the second sighting, or the 5 s rule as before (ready, not cenc); either way once.
-    timers.find((t) => t.ms === 5000).fn();
+    assert.equal(loads, 1, 'not yet: the data may just have come ' + JSON.stringify({ ahead, paused, readyState, gap }));
+    run(at);
     await new Promise(setImmediate);
     assert.equal(loads, 2, JSON.stringify({ ahead, paused, readyState, gap }));
     assert.equal(P.reloadedSince(before), true);
-    timers.find((t) => t.ms === 7500).fn();
+    run(15000);
     await new Promise(setImmediate);
-    assert.equal(loads, 2);
+    assert.equal(loads, 2, 'once');
   }
 });
 
-test('a freeze seen at one check only, then decoding, is not loaded again', async () => {
+test('a freeze seen for 1 s only, then decoding, is not loaded again', async () => {
   let loads = 0, frames = 0;
   const timers = [];
   const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
@@ -636,28 +855,80 @@ test('a freeze seen at one check only, then decoding, is not loaded again', asyn
   Object.assign(P.videos[0], { readyState: 1, seeking: true, currentTime: 297.9, play: () => Promise.resolve(),
     buffered: { length: 1, start: () => 293.8, end: () => 316.8 }, getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) });
   await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, info: { dynamic: false } }, 297.9);
-  timers.find((t) => t.ms === 2500).fn();
+  const run = freezeChecks(timers);
+  run(1500);   // seen at 0.5, 1 and 1.5 s: 1 s in a row
   frames = 3;
-  for (const ms of [5000, 7500, 10000, 12500, 15000]) timers.find((t) => t.ms === ms).fn();
+  run(15000);
   await new Promise(setImmediate);
   assert.equal(loads, 1);
 });
 
-test('a start stuck seeking with data under the playhead is loaded again at 5 s; one still waiting for data is not', async () => {
-  for (const [seeking, from, to, reloads] of [[true, 720, 737, 1], [true, 730, 737, 0], [true, 720, 725.5, 0], [false, 720, 737, 0]]) {
+test('a start stuck seeking with data under the playhead is loaded again once frozen as long as its decode-ahead; one still waiting for data is not', async () => {
+  // at: when it reloads. 724.1 lies 4.1 s into the range from 720 (decoded up to it, unshown, before a frame), 720.3
+  // only 0.3 s (1.5 s then), 731 lies 11 s in (never longer than 4.5 s: no later than the old 5 s).
+  for (const [seeking, from, to, now, at] of [[true, 720, 737, 724.1, 5000], [true, 720, 737, 720.3, 2000], [true, 720, 737, 731, 5000],
+    [true, 730, 737, 724.1, 0], [true, 720, 725.5, 724.1, 0], [false, 720, 737, 724.1, 0]]) {
     let loads = 0;
     const timers = [];
     const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
       { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return 0; } });
     P.forceEngine = 'shaka';
-    Object.assign(P.videos[0], { readyState: 1, seeking, currentTime: 724.1, play: () => Promise.resolve(),
+    Object.assign(P.videos[0], { readyState: 1, seeking, currentTime: now, play: () => Promise.resolve(),
       buffered: { length: 1, start: () => from, end: () => to }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
-    await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, info: { dynamic: false } }, 724.1);
-    timers.find((t) => t.ms === 2500).fn();
-    timers.find((t) => t.ms === 5000).fn();
-    await new Promise(setImmediate);
-    assert.equal(loads, 1 + reloads, JSON.stringify({ seeking, from, to }));
+    await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, info: { dynamic: false } }, now);
+    const run = freezeChecks(timers);
+    const label = JSON.stringify({ seeking, from, to, now });
+    if (at) {
+      run(at - 500);
+      await new Promise(setImmediate);
+      assert.equal(loads, 1, 'not yet ' + label);
+      run(at);
+      await new Promise(setImmediate);
+      assert.equal(loads, 2, label);
+    } else {
+      run(15000);
+      await new Promise(setImmediate);
+      assert.equal(loads, 1, 'readyState 1 without data under the playhead is still loading, at 5 s too ' + label);
+    }
   }
+});
+
+test('a TV that shows no frame count while it decodes up to a seek is not loaded again for it', async () => {
+  let loads = 0, frames = 0;
+  const timers = [];
+  const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
+    { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return 0; } });
+  P.forceEngine = 'shaka';
+  // A resume 4.1 s into its segment: frames only once it gets there, after 3.5 s.
+  Object.assign(P.videos[0], { readyState: 1, seeking: true, currentTime: 724.1, play: () => Promise.resolve(),
+    buffered: { length: 1, start: () => 720, end: () => 737 }, getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) });
+  await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, info: { dynamic: false } }, 724.1);
+  const run = freezeChecks(timers);
+  run(3500);
+  frames = 40;
+  run(15000);
+  await new Promise(setImmediate);
+  assert.equal(loads, 1);
+});
+
+test('a cenc start counts as frozen only once its licence is in', async () => {
+  let loads = 0;
+  const timers = [];
+  const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
+    { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return 0; } });
+  P.forceEngine = 'shaka';
+  Object.assign(P.videos[0], { readyState: 1, seeking: true, currentTime: 720.3, play: () => Promise.resolve(),
+    buffered: { length: 1, start: () => 720, end: () => 737 }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+  await P.load({ url: 'https://cdn/sdr.mpd', licenseUrl: 'https://lic', multiFeed: true, cenc: true, info: { dynamic: false } }, 720.3);
+  const run = freezeChecks(timers);
+  run(1000);
+  P.context.shakaPlayers[0].listeners.drmsessionupdate();   // the licence is in after 1 s
+  run(2500);
+  await new Promise(setImmediate);
+  assert.equal(loads, 1, 'seen from 1.5 s');
+  run(3000);
+  await new Promise(setImmediate);
+  assert.equal(loads, 2);
 });
 
 test('the freeze checks repeat until 15 s: a seek whose data comes after the 5 s check is still loaded again, once', async () => {
@@ -669,15 +940,47 @@ test('the freeze checks repeat until 15 s: a seek whose data comes after the 5 s
   Object.assign(P.videos[0], { readyState: 1, seeking: true, currentTime: 297.9, play: () => Promise.resolve(),
     buffered: { length: 1, start: () => 293.8, end: () => end }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
   await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, info: { dynamic: false } }, 297.9);
-  const at = (ms) => timers.find((t) => t.ms === ms).fn();
-  at(2500); at(5000);
+  const run = freezeChecks(timers);
+  run(6000);
   await new Promise(setImmediate);
   assert.equal(loads, 1, 'only 1.6 s of data yet');
   end = 316.8;
-  at(7500); at(10000); at(12500);
+  run(10500);
+  await new Promise(setImmediate);
+  assert.equal(loads, 1, 'seen for 4 s: 4.1 s into the range');
+  run(11000);
   await new Promise(setImmediate);
   assert.equal(loads, 2);
-  assert.deepEqual(timers.map((t) => t.ms).filter((ms) => ms >= 2500 && ms <= 15000 && ms % 2500 === 0).sort((a, b) => a - b), [2500, 5000, 7500, 10000, 12500, 15000]);
+  run(15000);
+  assert.equal(timers.filter((t) => t.ms === 500).length, 22, 'no checks after the reload');
+  // A frame decoded: no more checks.
+  const quiet = [];
+  const Q = await player(fakeAvPlay(), undefined, () => Promise.resolve(), { setTimeout: (fn, ms) => { quiet.push({ fn, ms }); return 0; } });
+  Q.forceEngine = 'shaka';
+  Object.assign(Q.videos[0], { readyState: 4, paused: false, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: 9 }) });
+  await Q.load({ url: 'https://cdn/hdr.m3u8', licenseUrl: '', multiFeed: true, hdr: true, info: { dynamic: false } }, 30);
+  freezeChecks(quiet)(20000);
+  assert.equal(quiet.filter((t) => t.ms === 500).length, 1);
+});
+
+test('a start whose data comes late on a slow line is still checked: a freeze at 16 s is loaded again; none after 30 s', async () => {
+  // Live Post-Race Show 2026-11-29: the first 2160p segment took 13.3 s, data at 14.5 s, frozen from 15.5 s.
+  for (const [dataAt, reloads] of [[15500, 1], [31000, 0]]) {
+    let loads = 0, end = 69.12;
+    const timers = [];
+    const P = await player(fakeAvPlay(), undefined, () => { loads++; return Promise.resolve(); },
+      { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return 0; } });
+    P.forceEngine = 'shaka';
+    Object.assign(P.videos[0], { readyState: 1, seeking: true, currentTime: 69.14, play: () => Promise.resolve(),
+      buffered: { length: 1, start: () => 69.12, end: () => end }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
+    await P.load({ url: 'https://cdn/tm.m3u8', licenseUrl: '', multiFeed: true, hdr: true, hlsAes: true, live: true, info: { dynamic: true } }, 69.14);
+    const run = freezeChecks(timers);
+    run(dataAt);
+    end = 86.4;
+    run(40000);
+    await new Promise(setImmediate);
+    assert.equal(loads, 1 + reloads, String(dataAt));
+  }
 });
 
 test('the frozen-HDR reload stands down after a stop, starts from a seek, and does not undo a pause', async () => {
@@ -693,7 +996,7 @@ test('the frozen-HDR reload stands down after a stop, starts from a seek, and do
     Object.assign(P.videos[0], { readyState: 4, currentTime: 0, play: () => { plays++; return Promise.resolve(); },
       pause() {}, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
     await P.load({ url: 'https://cdn/hdr.m3u8', licenseUrl: '', multiFeed: true, hdr: true, info: { dynamic: false } }, 30);
-    return { P, loads, check: timers.find((t) => t.ms === 5000), plays: () => plays, release: () => release && release() };
+    return { P, loads, check: { fn: () => freezeChecks(timers)(5000) }, plays: () => plays, release: () => release && release() };
   };
   // Stopped just before the check: no reload.
   let t = await setup();
@@ -729,7 +1032,7 @@ test('a frozen live start at the live point reloads at the live point; a named m
     P.videos[0].currentTime = 1018.9;
     if (seek === true) P.seekTo(500);
     if (seek === 'pause') { P.togglePause(); P.togglePause(); }   // paused and played on (Codex review): not the live point
-    timers.find((t) => t.ms === 5000).fn();
+    freezeChecks(timers)(5000);
     await new Promise(setImmediate);
     assert.equal(loads.length, 2);
     assert.equal(loads[1], want);
@@ -762,7 +1065,7 @@ test('the frozen-HDR reload keeps the viewer\'s commentary and subtitles', async
   await P.load({ url: 'https://cdn/hdr.m3u8', licenseUrl: '', multiFeed: true, hdr: true, info: { dynamic: false } }, 30);
   const first = P.languages.splice(0);
   assert.deepEqual(first, [['audio', 'de'], ['text', 'en'], ['subtitles', true]]);
-  timers.find((t) => t.ms === 5000).fn();
+  freezeChecks(timers)(5000);
   await new Promise(setImmediate);
   assert.deepEqual(P.languages, first);
 });
@@ -819,6 +1122,26 @@ test('a failed Shaka feed switch leaves the previous feed as the current stream'
   assert.equal(P.stream(), FEED);
 });
 
+test('a video whose play() returns nothing (Tizen 3, Chromium 47) starts, is kept playing and switches feeds', async () => {
+  const timers = [];
+  const P = await player(fakeAvPlay(), undefined, () => Promise.resolve(), { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; } });
+  P.forceEngine = 'shaka';
+  const [a, b] = P.videos;
+  let plays = 0;
+  P.videos.forEach((v) => Object.assign(videoFake(v, () => 30), { play() { plays++; v.paused = false; } }));   // no promise
+  await P.load(FEED, null);
+  a.paused = true;                                   // cancelled by the TV: keepPlaying retries it
+  assert.doesNotThrow(() => timers.splice(0).forEach((t) => t.fn()));
+  assert.equal(a.paused, false);
+  const switched = P.switchTo(Object.assign({}, FEED, { url: FEED.url.replace('x', 'y') }), null);
+  for (let k = 0; k < 6; k++) { await new Promise(setImmediate); timers.splice(0).forEach((t) => t.fn()); b.fire('playing'); }
+  await switched;
+  assert.equal(P.videos[1].paused, false);
+  assert.ok(plays >= 3);
+  P.togglePause(); P.togglePause();
+  assert.equal(a.paused || b.paused, false);
+});
+
 test('a Shaka feed switch made while paused stays paused, playing muted only until a frame shows', async () => {
   const timers = [];
   let frames = 0;
@@ -872,7 +1195,7 @@ test('the frozen-HDR reload keeps the viewer\'s subtitles also when they pause w
     getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
   await P.load({ url: 'https://cdn/hdr.m3u8', licenseUrl: '', multiFeed: true, hdr: true, info: { dynamic: false } }, 30);
   P.languages.splice(0);
-  timers.find((t) => t.ms === 5000).fn();   // frozen: it reloads
+  freezeChecks(timers)(5000);   // frozen: it reloads
   P.togglePause();                          // and the viewer pauses before the reload is done
   release();
   await new Promise(setImmediate);
@@ -971,6 +1294,55 @@ function comboShaka(P) {
   return spy;
 }
 const comboInfo = { feeds: [{ k: 0, variants: [{ height: 2160, uri: 'https://cdn/f0/v2160.m3u8' }] }, { k: 1, variants: [{ height: 540, uri: 'https://cdn/f1/v540.m3u8' }] }] };
+
+test('a feed kept ready for an instant switch gets its playlists parsed, never segments, at any playing quality', async () => {
+  // Segments of another feed fetched beside a 4K feed slowed its downloads and its ABR went up and down (user, 2026-11-29).
+  for (const playing of [2160, 1080, 540]) {
+    const fetched = [];
+    const fetch = async (url) => { fetched.push(String(url)); return { ok: true, status: 200, text: async () => '#EXTM3U', arrayBuffer: async () => new ArrayBuffer(8) }; };
+    const P = await player(fakeAvPlay(), { 'f1tv.settings': JSON.stringify({ audio: 'eng' }) }, async () => {}, { fetch });
+    comboShaka(P);
+    Object.assign(P.videos[0], { play: () => Promise.resolve(), paused: false, currentTime: 100,
+      buffered: { length: 1, start: () => 100, end: () => 130 }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 9 }) });
+    P.context.variants = [
+      { id: 1, bandwidth: 17000000, height: playing, width: 3840, language: 'en', channelsCount: 2, active: true },
+      { id: 4, bandwidth: 7000001, height: 1080, width: 1920, language: 'en', channelsCount: 2 }];
+    const info = { feeds: [{ k: 0, variants: [{ height: 2160, uri: 'https://cdn/f0/v2160.m3u8' }], audio: {} },
+      { k: 1, variants: [{ height: 1080, uri: 'https://cdn/f1/v1080.m3u8' }], audio: {} }] };
+    await P.load({ url: 'https://cdn/f0/master.m3u8', hdr: true, licenseUrl: '', multiFeed: true, info: { dynamic: false },
+      combo: { uri: 'blob:combo', k: 0, info } }, null);
+    let parsed = 0;
+    const index = { find: () => 17, get: (n) => ({ getUris: () => ['https://cdn/f1/seg' + n + '.ts'], getStartByte: () => 0, getEndByte: () => null }) };
+    const video = { segmentIndex: null, codecs: 'hvc1.2.4.L120.B0', createSegmentIndex() { parsed++; video.segmentIndex = index; return Promise.resolve(); } };
+    P.context.shakaPlayers[0].getManifest = () => ({ variants: [{ id: 4, video, audio: null }] });
+    P.comboPrepare([1]);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(parsed, 1, 'its playlist parsed');
+    assert.deepEqual(fetched, [], playing + 'p playing: nothing downloaded beside the playing feed');
+    await P.unload();
+  }
+});
+
+test('a feed kept ready parses the quality a switch would pick on this line (720p at 20 Mbit/s, not 1080p)', async () => {
+  const P = await player(fakeAvPlay(), { 'f1tv.settings': JSON.stringify({ audio: 'eng' }) }, async () => {});
+  comboShaka(P);
+  Object.assign(P.videos[0], { play: () => Promise.resolve(), paused: false, currentTime: 100, getVideoPlaybackQuality: () => ({ totalVideoFrames: 9 }) });
+  P.context.bandwidth = 20000000;
+  P.context.variants = [
+    { id: 1, bandwidth: 17000000, height: 2160, width: 3840, language: 'en', channelsCount: 2, active: true },
+    { id: 4, bandwidth: 7000001, height: 1080, width: 1920, language: 'en', channelsCount: 2 },
+    { id: 5, bandwidth: 3000001, height: 720, width: 1280, language: 'en', channelsCount: 2 }];
+  await P.load({ url: 'https://cdn/f0/master.m3u8', hdr: true, licenseUrl: '', multiFeed: true, info: { dynamic: false },
+    combo: { uri: 'blob:combo', k: 0, info: comboInfo } }, null);
+  const parsed = [];
+  const stream = (h) => ({ segmentIndex: null, codecs: 'hvc1', createSegmentIndex() { parsed.push(h); return Promise.resolve(); } });
+  const manifest = { variants: [{ id: 4, video: stream(1080), audio: null }, { id: 5, video: stream(720), audio: null }] };
+  P.context.shakaPlayers[0].getManifest = () => manifest;
+  P.comboPrepare([1]);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(parsed, [720]);
+  await P.unload();
+});
 
 test('a normal Shaka stream (Pro, SDR, one feed) never gets the combined master\'s request hook or ABR', async () => {
   const P = await player(fakeAvPlay(), {}, async () => {});
@@ -1286,8 +1658,7 @@ test('the first cenc video, stalled before any data (readyState 1), is loaded on
     P.forceEngine = 'shaka';
     Object.assign(P.videos[0], { readyState, play: () => Promise.resolve(), getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }) });
     await P.load({ url: 'https://cdn/x.mpd', licenseUrl: 'https://lic', multiFeed: true, cenc, hdr: !cenc, info: { dynamic: false } }, 600);
-    const check = timers.find((t) => t.ms === 5000);
-    if (check) check.fn();
+    freezeChecks(timers)(5000);
     await new Promise(setImmediate);
     assert.equal(loads, 1 + reloads, JSON.stringify({ cenc, readyState }));
   }
@@ -1412,4 +1783,72 @@ test('BACK while a reopening switch waits for the previous player to close: the 
   P.context.shakaPlayers.forEach((p) => { p.unload = () => Promise.resolve(); });
   assert.equal(await sw, 'cancelled');
   assert.deepEqual(urls, ['https://cdn/intl.m3u8'], 'the new feed was never opened');
+});
+
+/** Samsung's webapis.appcommon as far as the screensaver goes: what the app asked for ('off' / 'on'). */
+function fakeAppCommon() {
+  const asked = [];
+  return { asked, last: () => asked[asked.length - 1],
+    AppCommonScreenSaverState: { SCREEN_SAVER_OFF: 0, SCREEN_SAVER_ON: 1 },
+    setScreenSaver: (state) => { asked.push(state === 0 ? 'off' : 'on'); } };
+}
+
+/** The player with its repeating timers in the test's hands: tick() is time passing, every running timer fires once. */
+async function withTimers(av, shakaLoad, saver) {
+  const intervals = new Map();
+  let id = 0;
+  const P = await player(av, undefined, shakaLoad, { webapis: { avplay: av, appcommon: saver },
+    setInterval: (fn) => { intervals.set(++id, fn); return id; }, clearInterval: (i) => intervals.delete(i) });
+  const tick = () => [...intervals.values()].forEach((fn) => fn());
+  return { P, tick, aMinute: () => { for (let i = 0; i < 6; i++) tick(); } };
+}
+
+test('the TV\'s screensaver is held off while the picture moves, and allowed again once it stands still (AVPlay)', async () => {
+  const av = fakeAvPlay(), saver = fakeAppCommon();
+  const { P, tick, aMinute } = await withTimers(av, undefined, saver);
+  let ms = 0;
+  const plays = () => { ms += 10000; av.listener.oncurrentplaytime(ms); tick(); };   // ten seconds of playback
+  aMinute();
+  assert.equal(saver.last(), undefined, 'nothing asked before anything plays (the TV allows it by itself)');
+  await P.load(LIVE, null);
+  plays(); plays();
+  assert.equal(saver.last(), 'off', 'playing');
+  await P.switchTo(Object.assign({}, LIVE, { url: LIVE.url.replace('Main', 'OBC') }), null);
+  plays(); plays();
+  assert.equal(saver.last(), 'off', 'playing after a feed switch');
+  P.togglePause(); aMinute();
+  assert.equal(saver.last(), 'on', 'paused by the viewer');
+  P.togglePause(); plays(); plays();
+  assert.equal(saver.last(), 'off', 'playing again');
+  av.listener.onerror('PLAYER_ERROR_CONNECTION_FAILED'); aMinute();
+  assert.equal(saver.last(), 'on', 'playback stopped with an error');
+  await P.load(LIVE, null); plays(); plays();
+  assert.equal(saver.last(), 'off');
+  P.context.document.hidden = true;
+  P.context.document.fire('visibilitychange');
+  assert.equal(saver.last(), 'on', 'the app went to the background (its timers stop there)');
+  P.context.document.hidden = false; plays(); plays();
+  assert.equal(saver.last(), 'off');
+  await P.unload(); aMinute();
+  assert.equal(saver.last(), 'on', 'the viewer left the player');
+});
+
+test('the screensaver follows the picture on Shaka too: a video the TV paused itself, a start that never moves', async () => {
+  const saver = fakeAppCommon();
+  const { P, tick, aMinute } = await withTimers(fakeAvPlay(), () => Promise.resolve(), saver);
+  P.forceEngine = 'shaka';
+  P.videos.forEach((v) => videoFake(v, () => 30));
+  const [a] = P.videos;
+  await P.load(FEED, null);
+  await a.play();
+  const plays = () => { a.currentTime += 10; tick(); };
+  plays(); plays();
+  assert.equal(saver.last(), 'off');
+  a.paused = true; aMinute();                      // stopped without the viewer pausing (a play() the TV refused)
+  assert.equal(saver.last(), 'on');
+  a.paused = false; plays(); plays();
+  assert.equal(saver.last(), 'off');
+  await P.load(Object.assign({}, FEED, { url: FEED.url.replace('x', 'y') }), null);
+  aMinute();
+  assert.equal(saver.last(), 'on', 'a start whose picture never moves allows it');
 });

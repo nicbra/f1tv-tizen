@@ -60,11 +60,7 @@ async function player(av, storage, shakaLoad, globals, manifest) {
   }
   class ShakaPlayer {
     constructor() { this.responseFilters = []; (context.shakaPlayers = context.shakaPlayers || []).push(this); }
-    // As on the TV once the MediaSource is lost (context.mseGone): an attach that sets one up never finishes.
-    attach(video, initMediaSource) {
-      (context.attaches = context.attaches || []).push(initMediaSource);
-      return context.mseGone && initMediaSource !== false ? new Promise(() => {}) : Promise.resolve();
-    }
+    attach() { return Promise.resolve(); }
     resetConfiguration() { this.abrFactory = null; }
     configure(config, value) { configs.push(config); if (config === 'abrFactory') this.abrFactory = value; }
     async load(url, start) {
@@ -91,6 +87,8 @@ async function player(av, storage, shakaLoad, globals, manifest) {
     selectTextLanguage(l) { languages.push(['text', l]); }
     setTextTrackVisibility(on) { languages.push(['subtitles', on]); }
     addEventListener(type, fn) { (this.listeners = this.listeners || {})[type] = fn; }
+    removeEventListener(type, fn) { if (this.listeners && this.listeners[type] === fn) delete this.listeners[type]; }
+    isLive() { return !!context.live; }
     unload() { return Promise.resolve(); }
   }
   const context = vm.createContext(Object.assign({
@@ -98,10 +96,12 @@ async function player(av, storage, shakaLoad, globals, manifest) {
     shaka: { polyfill: { installAll() {} }, Player: ShakaPlayer, text: { SimpleTextDisplayer },
       net: { NetworkingEngine: { RequestType: { MANIFEST: 0, LICENSE: 2, KEY: 6 } } },
       util: { Error: { Category: {} }, StringUtils: { fromUTF8: (b) => Buffer.from(b).toString('utf8'), toUTF8: (s) => Buffer.from(s) } } },
-    document: { body: el() },
+    document: Object.assign(el(), { body: el() }),
     localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
     fetch: async () => ({ ok: true }), // the stream helper service answers its ping
-    setTimeout, clearTimeout, setInterval, clearInterval, Date, Math, JSON, Promise, encodeURIComponent, URL, TextDecoder
+    // Repeating timers (the player's screensaver check) don't keep a finished test file running.
+    setTimeout, clearTimeout, setInterval: (fn, ms) => setInterval(fn, ms).unref(), clearInterval,
+    Date, Math, JSON, Promise, encodeURIComponent, URL, TextDecoder
   }, globals));
   for (const f of ['settings.js', 'failure.js', 'ways.js', 'proxy.js', 'ttml.js', 'player.js']) vm.runInContext(readFileSync(path.join(__dirname, '..', '..', 'app/js', f), 'utf8'), context);
   const second = el();

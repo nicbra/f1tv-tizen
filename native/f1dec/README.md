@@ -2,9 +2,7 @@
 
 The small feeds of the H.264 multiview (2018-2024 replays) are decoded by this decoder, built as WebAssembly
 (`app/js/f1dec.wasm`), one decoder per feed in a worker of its own (`app/js/mvdec-worker.js`), so the TV's cores work in
-parallel. Samsung's own software decoder (EMSS) runs every feed through one serial budget of ~7 ms per picture plus the
-decoding: on the 2021 QE55Q77A it reached ~95 pictures/s in all, 16.7-25 fps for three small feeds. With this decoder
-three 270p feeds play at 50 fps each beside the 1080p50 big feed (see `app/js/mvsoft.js`, engine `wasm`).
+parallel. On the 2021 QE55Q77A three 270p feeds play at 50 fps each beside the 1080p50 big feed (see `app/js/mvsoft.js`, engine `wasm`).
 
 ## What it decodes
 

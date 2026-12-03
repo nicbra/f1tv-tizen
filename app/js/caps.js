@@ -5,7 +5,9 @@ var Caps = (function () {
   // A path ruled out comes back for one try after a while (a bad evening, F1's servers or a since fixed bug should not
   // turn something off for good): 3 days after failures, 14 after a crash, twice as long after each try that went wrong
   // again, at most 60 days.
-  var RETRY_FAILED = 3 * DAY, RETRY_CRASHED = 14 * DAY, RETRY_MAX = 60 * DAY;
+  // A way that failed twice comes back after a day, doubling to a week: viewers get the 4K HDR and 5.1 they pay for
+  // back soon after a bad evening (slow CDN, a passing bug). Crashes wait longer: a crash takes the app down.
+  var RETRY_FAILED = DAY, RETRY_FAILED_MAX = 7 * DAY, RETRY_CRASHED = 14 * DAY, RETRY_MAX = 60 * DAY;
   // A crash wears off after three clean runs of at least 10 minutes on the same path.
   var CLEAN_RUN = 10 * 60000, CLEAN_RUNS = 3;
   /**
@@ -128,7 +130,8 @@ var Caps = (function () {
   function avoided(path) {
     var p = record.paths[path];
     if (!p || !ruledOut(p)) return false;
-    var wait = Math.min(RETRY_MAX, (crashes(p) ? RETRY_CRASHED : RETRY_FAILED) * Math.pow(2, p.retries || 0));
+    var wait = crashes(p) ? Math.min(RETRY_MAX, RETRY_CRASHED * Math.pow(2, p.retries || 0))
+      : Math.min(RETRY_FAILED_MAX, RETRY_FAILED * Math.pow(2, p.retries || 0));
     return Date.now() - (p.badAt || 0) < wait;
   }
 

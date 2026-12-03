@@ -10,6 +10,9 @@
  *     'content'    this video's offer or feeds can't play this way (an offer the app can't use, feeds the helper can't
  *                  combine): the way is off for this video, nothing is learned about the TV
  *     'stuck'      AVPlay's preparation hung, or its player won't open again
+ *     'bug'        an exception of the app's own code (a TypeError, say), or a start that ended after one: the way is off
+ *                  for this video (it would throw again), and nothing is learned about the TV (UN55MU6100, 2026-11-29:
+ *                  our play() bug was counted against its only way, and its replays ended "no way left")
  *     'way'        the engine failed with this stream: the way is off for this video and counts against it on this TV
  * Errors the app makes carry their cause (`e.failure`, set where they are thrown: hdr.js, mvsoft.js, proxy.js) and
  * their code (`e.diag`); the engines' own errors are read by their codes. Message text is read only for the few
@@ -17,6 +20,11 @@
  */
 var Failure = (function () {
   'use strict';
+
+  // Uncaught exceptions of the app's own code (a timer's TypeError, say) since the page started: a start watch that ends
+  // after one blames the app, not the way (app.js watchStart).
+  var uncaught = 0;
+  try { window.addEventListener('error', function (ev) { if (ev && ev.message) uncaught++; }); } catch (e) { /* no window */ }
 
   // AVPlay's error types the diagnostics contract keeps as they are (others: AVPLAY_ERROR without a platform code).
   var AV_ERRORS = { PLAYER_ERROR_CONNECTION_FAILED: 'NETWORK_ERROR', PLAYER_ERROR_NOT_SUPPORTED_FORMAT: 'UNSUPPORTED',
@@ -59,7 +67,7 @@ var Failure = (function () {
     if (/^encrypted HDR stream$|^HDR: (?!media request failed)/.test(m)) return { code: 'UNSUPPORTED', platform: null };
     if (/^HDR: media request failed|^HDR preparation timed out/.test(m)) return { code: 'NETWORK_ERROR', platform: null };
     if (/^helper did not answer$|^Stream helper service did not start$|^Could not prepare (HDR manifest|multiview)$/.test(m)) return { code: 'HELPER_ERROR', platform: null };
-    if (e instanceof TypeError && /fetch|network/i.test(m)) return { code: 'NETWORK_ERROR', platform: null };
+    if ((e instanceof TypeError || e.name === 'TypeError') && /fetch|network/i.test(m)) return { code: 'NETWORK_ERROR', platform: null };
     return { code: 'OTHER', platform: null };
   }
 
@@ -93,6 +101,8 @@ var Failure = (function () {
     if (i.code === 'HELPER_ERROR') return /did not (answer|start)$/.test(m) ? 'transient' : 'content';
     // A clear HDR answer whose playlist has keys (app.js), or an HDR answer hdr.js couldn't use.
     if (i.code === 'UNSUPPORTED' && (m === 'encrypted HDR stream' || /^HDR: /.test(m))) return 'content';
+    // The JavaScript engine's own errors, thrown by the app's code (a network TypeError is the network's, above).
+    if (e && i.code === 'OTHER' && /^(TypeError|ReferenceError|RangeError|SyntaxError)$/.test(String(e.name))) return 'bug';
     return 'way';
   }
 
@@ -108,5 +118,6 @@ var Failure = (function () {
     } catch (e) { return null; }
   }
 
-  return { info: info, make: make, cause: cause, avError: avError, helperSite: helperSite };
+  return { info: info, make: make, cause: cause, avError: avError, helperSite: helperSite,
+    uncaught: function () { return uncaught; } };
 })();

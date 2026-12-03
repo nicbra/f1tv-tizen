@@ -204,28 +204,30 @@ test('failures caused by the network or a server are kept apart and never rule a
   assert.equal(h.caps.usable('avplay:hdr'), true, 'one real failure between unclear ones');
 });
 
-test('a path ruled out by failures gets a try after 3 days, then waits twice as long after each try that fails', () => {
+test('a path ruled out by failures gets a try after a day, then waits twice as long after each failed try, a week at most', () => {
+  // Viewers get the 4K HDR and 5.1 they pay for back soon after a bad evening (user, 2026-12-02; was 3 days to 60).
   const h = boot();
   h.caps.failed('avplay:hdr'); h.caps.failed('avplay:hdr');
   assert.equal(h.caps.avoided('avplay:hdr'), true);
-  h.at(100000 + 3 * DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
-  h.at(100000 + 3 * DAY); assert.equal(h.caps.usable('avplay:hdr'), true);
-  // The try fails: 6 days now, then 12.
-  const t1 = 100000 + 3 * DAY; h.caps.failed('avplay:hdr');
+  h.at(100000 + DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
+  h.at(100000 + DAY); assert.equal(h.caps.usable('avplay:hdr'), true);
+  // The try fails: 2 days now, then 4.
+  const t1 = 100000 + DAY; h.caps.failed('avplay:hdr');
   assert.equal(h.caps.report().paths['avplay:hdr'].retries, 1);
-  h.at(t1 + 6 * DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
-  h.at(t1 + 6 * DAY); assert.equal(h.caps.usable('avplay:hdr'), true);
-  const t2 = t1 + 6 * DAY; h.caps.failed('avplay:hdr');
-  h.at(t2 + 12 * DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
-  // Never longer than 60 days.
+  h.at(t1 + 2 * DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
+  h.at(t1 + 2 * DAY); assert.equal(h.caps.usable('avplay:hdr'), true);
+  const t2 = t1 + 2 * DAY; h.caps.failed('avplay:hdr');
+  h.at(t2 + 4 * DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
+  // Never longer than a week.
   const r = JSON.parse(h.store['f1tv.caps']); r.paths['avplay:hdr'].retries = 10; h.store['f1tv.caps'] = JSON.stringify(r);
-  const later = boot(h.store, { now: t2 + 60 * DAY });
+  assert.equal(boot(h.store, { now: t2 + 7 * DAY - 1 }).caps.usable('avplay:hdr'), false);
+  const later = boot(h.store, { now: t2 + 7 * DAY });
   assert.equal(later.caps.usable('avplay:hdr'), true);
-  // A try that plays: the record is clean again, and the next ruling waits 3 days.
+  // A try that plays: the record is clean again, and the next ruling waits a day.
   later.caps.ok('avplay:hdr');
   assert.equal(later.caps.report().paths['avplay:hdr'].retries, 0);
   later.caps.failed('avplay:hdr'); later.caps.failed('avplay:hdr');
-  later.at(t2 + 63 * DAY); assert.equal(later.caps.usable('avplay:hdr'), true);
+  later.at(t2 + 8 * DAY); assert.equal(later.caps.usable('avplay:hdr'), true);
 });
 
 test('a path ruled out by crashes waits 14 days for its try; older records count from their last outcome', () => {
@@ -235,8 +237,8 @@ test('a path ruled out by crashes waits 14 days for its try; older records count
   h.at(at + 14 * DAY - 1); assert.equal(h.caps.usable('avplay:hdr'), false);
   h.at(at + 14 * DAY); assert.equal(h.caps.usable('avplay:hdr'), true);
   const old = { version: 1, firmware: 'TV-1', browser: { cenc: null, cbcs: null }, paths: { 'avplay:cbcs': { ok: 0, failed: 2, crashed: 0, last: 5000 } } };
-  assert.equal(boot({ 'f1tv.caps': JSON.stringify(old) }, { now: 5000 + 3 * DAY - 1 }).caps.avoided('avplay:cbcs'), true);
-  assert.equal(boot({ 'f1tv.caps': JSON.stringify(old) }, { now: 5000 + 3 * DAY }).caps.avoided('avplay:cbcs'), false);
+  assert.equal(boot({ 'f1tv.caps': JSON.stringify(old) }, { now: 5000 + DAY - 1 }).caps.avoided('avplay:cbcs'), true);
+  assert.equal(boot({ 'f1tv.caps': JSON.stringify(old) }, { now: 5000 + DAY }).caps.avoided('avplay:cbcs'), false);
 });
 
 test('three clean runs of 10 minutes wear one crash off; short runs and runs that end in a failure do not', () => {

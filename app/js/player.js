@@ -41,7 +41,7 @@ var Player = (function () {
     var reloadedAt = 0;   // when reloadIfFrozen last loaded a frozen start again
     var licenseHeaders = {};
     var userPaused = false;
-    var swapping = false;   // a feed switch is under way; the outgoing feed stays current until it is done
+    var swapping = 0;   // the generation of a feed switch under way (the outgoing feed stays current until it is done)
     var generation = 0;     // bumped by every load, swap and unload, so late callbacks can tell they are stale
 
     /**
@@ -82,87 +82,19 @@ var Player = (function () {
 
     /*
      * Instant feed switches (js/combo.js): one master holds every feed, so a switch is a variant switch in this player.
-     * Ahead: segments the app fetched before a switch asks for them (the TV's browser doesn't cache F1's segments).
-     * Installed the first time a combined master plays; from then on Shaka's https requests ask it first (a lookup by
-     * address, then Shaka's own fetch), and only files the app prefetched come from memory. Copies go out (the TS
-     * worker takes the buffers it gets).
+     * Ahead: Shaka's own segment downloads in flight, so a switch can cancel the outgoing feed's (abortFor). Installed the
+     * first time a combined master plays, as Shaka's https scheme. It held prefetched segments of other feeds too until
+     * 2026-11-29: fetched beside a 4K feed they slowed its downloads, which its ABR measures, and the quality went up and
+     * down (user); switches now download what they show.
      */
     var Ahead = (function () {
-      var store = {}, order = [], bytes = 0, MAX = 32 * 1024 * 1024, TTL = 30000, installed = false;
-      var inflight = [], aborted = [], pending = {};   // Shaka's segment downloads; the app's own prefetches by address
-      function drop(uri) {
-        var e = store[uri];
-        if (!e) return;
-        bytes -= e.data.byteLength;
-        delete store[uri];
-        order.splice(order.indexOf(uri), 1);
-      }
-      function fresh(e) { return !!e && (e.keep || Date.now() - e.at <= TTL); }
-      function put(uri, data, keep) {
-        drop(uri);
-        store[uri] = { data: data, at: Date.now(), keep: !!keep };
-        order.push(uri);
-        bytes += data.byteLength;
-        // Old media first; inits and keys (tiny, needed by every switch to their feed) only when nothing else is left.
-        for (var i = 0; bytes > MAX && i < order.length;) { if (store[order[i]].keep) i++; else drop(order[i]); }
-        while (bytes > MAX && order.length) drop(order[0]);
-      }
-      function take(uri) {
-        var e = store[uri];
-        if (!fresh(e)) { drop(uri); return null; }
-        return e.data.slice(0);
-      }
-      /** The app's own download of `uri` (a prefetch): kept while under way, so a switch asking for it joins it. */
-      function fetchInto(uri, keep, init) {
-        if (fresh(store[uri])) return Promise.resolve();
-        if (pending[uri]) return pending[uri].promise;
-        var ctl = typeof AbortController === 'function' ? new AbortController() : null;
-        var job = { ctl: ctl };
-        // A prefetch is a guess: given up after 15 s (a switch joined to it then downloads it itself).
-        var deadline = setTimeout(function () { if (ctl) ctl.abort(); }, 15000);
-        job.promise = fetch(uri, Object.assign({ signal: ctl ? ctl.signal : undefined }, init || {})).then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          return r.arrayBuffer();
-        }).then(function (b) {
-          clearTimeout(deadline);
-          if (pending[uri] === job) delete pending[uri];
-          if (job.data === false) return;   // cleared meanwhile (unload)
-          put(uri, b, keep);
-        }, function (e) { clearTimeout(deadline); if (pending[uri] === job) delete pending[uri]; throw e; });
-        pending[uri] = job;
-        return job.promise;
-      }
+      var installed = false, inflight = [], aborted = [];
       function install() {
         if (installed) return;
         installed = true;
         var NE = shaka.net.NetworkingEngine, F = shaka.net.HttpFetchPlugin, X = shaka.net.HttpXHRPlugin;
         var net = F && F.isSupported && F.isSupported() ? F.parse : X.parse;
         NE.registerScheme('https', function (uri, request, type, progress, headersReceived, config) {
-          // Part of a file (a byte range): never from the store, which holds whole files.
-          var h = request.headers || {}, ranged = !!(h.Range || h.range);
-          var data = null;
-          try { data = ranged ? null : take(uri); } catch (e) { data = null; }
-          var done = function (d) { return { uri: uri, originalUri: uri, data: d, headers: {}, fromCache: true }; };
-          if (data) return shaka.util.AbortableOperation.completed(done(data));
-          // A prefetch of it still under way: wait for that rather than download it twice. If it fails (or gives up),
-          // the usual download; cancelled by Shaka, it stops waiting at once.
-          var job = ranged ? null : pending[uri];
-          if (job && shaka.util.AbortableOperation) {
-            var E = shaka.util.Error, cancelled = false, inner = null, stop = null;
-            var stopped = new Promise(function (res, rej) { stop = rej; });
-            var waited = Promise.race([job.promise, stopped]).then(function () { return take(uri); }, function () { return null; });
-            var promise = waited.then(function (d) {
-              if (cancelled) throw new E(E.Severity.CRITICAL, E.Category.PLAYER, E.Code.OPERATION_ABORTED);
-              if (d) return done(d);
-              inner = net(uri, request, type, progress, headersReceived, config);
-              return inner.promise;
-            });
-            return new shaka.util.AbortableOperation(promise, function () {
-              cancelled = true;
-              stop(new Error('cancelled'));
-              return inner ? inner.abort() : Promise.resolve();
-            });
-          }
           var op = net(uri, request, type, progress, headersReceived, config);
           // Shaka's segment downloads in flight, with the stream they are for (the slot's request filter marks
           // them), so a feed switch can cancel the outgoing stream's (see abortFor).
@@ -179,30 +111,17 @@ var Player = (function () {
        * Cancels this slot's downloads for the outgoing streams (`streams`): Shaka flushes for a switch only once what it
        * is fetching for that type has arrived, and on a slow line a 2160p segment of the old feed (~12 MB), or a sound
        * segment, held switches for seconds (2026-11-23). Shaka takes an aborted download as it does its own.
-       * Also stops the app's prefetches other than `keep(uri)` (the destination's), so the switch gets the line.
        */
-      function abortFor(slot, streams, keep) {
+      function abortFor(slot, streams) {
         inflight.slice().forEach(function (e) {
           if (e.owner.slot !== slot || streams.indexOf(e.owner.stream) < 0) return;
           try { e.op.abort(); } catch (x) { /* done already */ }
           aborted.push({ uri: e.uri.replace(/^.*\//, ''), type: e.owner.type, ms: Date.now() - e.at });
           if (aborted.length > 10) aborted.shift();
         });
-        Object.keys(pending).forEach(function (uri) {
-          if (keep(uri)) return;
-          var job = pending[uri];
-          delete pending[uri];
-          if (job.ctl) job.ctl.abort();
-        });
       }
-      function clear() {
-        order.slice().forEach(drop);
-        Object.keys(pending).forEach(function (uri) { var job = pending[uri]; job.data = false; if (job.ctl) job.ctl.abort(); delete pending[uri]; });
-      }
-      return { has: function (uri) { return fresh(store[uri]) || !!pending[uri]; }, ready: function (uri) { return fresh(store[uri]); },
-        take: take, fetchInto: fetchInto, install: install,
-        abortFor: abortFor, clear: clear,
-        size: function () { return { files: order.length, bytes: bytes, pending: Object.keys(pending).length, inflight: inflight.length, aborted: aborted.slice() }; } };
+      return { install: install, abortFor: abortFor,
+        size: function () { return { inflight: inflight.length, aborted: aborted.slice() }; } };
     })();
 
     /** Feed number of a Shaka variant (track) of a combined master; -1 for other streams. */
@@ -282,9 +201,10 @@ var Player = (function () {
     function makeSlot(video) {
       var player = new shaka.Player();
       var slot = { p: player, v: video, hdr: false };
-      // Attaching sets up a MediaSource and waits for it to open: one lost for this app run (engineLost, after a page
-      // reload too) never opens, and the app's start waited on the splash for ever.
-      return player.attach(video, engineOpen('shaka')).then(function () {
+      return player.attach(video).then(function () {
+        // The licence of the load under way is in (reloadIfFrozen): it can come before load() resolves, so the latch is
+        // the slot's, cleared before each load (Codex review 2026-11-29).
+        player.addEventListener('drmsessionupdate', function () { slot.licensed = true; });
         player.getNetworkingEngine().registerRequestFilter(function (type, request, context) {
           var types = shaka.net.NetworkingEngine.RequestType;
           // Which slot and stream a segment download is for (Ahead.abortFor cancels the outgoing stream's at a switch).
@@ -311,7 +231,7 @@ var Player = (function () {
           emit('error', describe(d), errorInfo(d));
         });
         player.addEventListener('buffering', function (ev) { if (slots[cur] === slot) emit('buffering', ev.buffering); });
-        video.addEventListener('ended', function () { if (slots[cur] === slot && !swapping) emit('ended'); });
+        video.addEventListener('ended', function () { if (slots[cur] === slot && !(swapping && swapping === generation)) emit('ended'); });
         return slot;
       });
     }
@@ -413,7 +333,13 @@ var Player = (function () {
         abr: { enabled: true, defaultBandwidthEstimate: startEstimate(slot, stream.hdr), useNetworkInformation: false, switchInterval: 4 },
         // F1's DASH says minBufferTime PT30S, and Shaka waits for max(that, rebufferingGoal) at playbackRate 0 before
         // playing: a live start ~25 s from the edge can't buffer 30 s, so it sat frozen ~10 s (Las Vegas FP1, 2026-11-20).
-        manifest: { hls: { ignoreManifestProgramDateTime: false, liveSegmentsDelay: hlsLiveSegments }, dash: { ignoreMinBufferTime: true } }
+        // disableClosedCaptionsDetection: a master that declares no CLOSED-CAPTIONS made Shaka download the first
+        // segment of the video playlist and parse it for CEA-608 before anything else: every F1 master but the
+        // 2018-2020 TS ones, which declare theirs (still read). Live Qatar 2026, player_tm 2160p: an 11 MB segment from
+        // the window's start (~1.9 s), ~1 s parsing it, then the live segment: picture 7.8 s after the request, 4.7 s
+        // without. No F1 video in the stream library carries undeclared captions (GA94 scan, 2026-11-29).
+        manifest: { hls: { ignoreManifestProgramDateTime: false, liveSegmentsDelay: hlsLiveSegments, disableClosedCaptionsDetection: true },
+          dash: { ignoreMinBufferTime: true } }
       });
     }
 
@@ -549,12 +475,14 @@ var Player = (function () {
       slot.v.classList.remove('hidden');
       userPaused = false;
       slot.moved = false;   // a seek or pause since this load (seekTo, pause): a frozen reload keeps that moment
+      slot.licensed = false;
+      startAtSegment(slot, stream, startTime);
       return slot.p.load(srcOf(stream), startTime == null ? null : startTime, mimeOf(stream)).then(function () {
         applyPrefs(slot.p, stream);
         relayCues(slot);
         startCaptions(slot, stream);
         // Resetting another video element can cancel play(); keepPlaying retries it.
-        var started = slot.v.play();
+        var started = playVideo(slot.v);
         keepPlaying(slot.v, 5000);
         if (stream.hdr || stream.cenc) reloadIfFrozen(slot, stream, startTime, gen);
         // play() resolves only once the video plays: a start that never gets there (no decodable data) must still end
@@ -563,38 +491,117 @@ var Player = (function () {
       });
     }
 
+    /*
+     * A live start at the live point begins where its first segment begins. Shaka starts liveSegmentsDelay segments from
+     * the end, anywhere inside a segment, often seconds in: the TV then decoded those seconds before the first picture,
+     * showed it with ~1-2 s ahead and decoded nothing more until the next segment was in (live Qatar 2026, player_tm
+     * 2160p: the start 0.8 s before its segment's end; no frame decoded for 1.7 s after the first picture while the
+     * clock ran on). Shaka's own startAtSegmentBoundary started live HLS at the window's start instead (it snaps from
+     * position 0 when no start is given). So at Shaka's start seek the start moves back to the first video segment's
+     * start (0-5.76 s further from the edge; a key frame and a whole segment ahead): picture 4.5-5.3 s after the
+     * request, frames decoded throughout (same evening). Every live load at the live point: first loads, frozen reloads
+     * at LIVE and feed switches made at LIVE (ownLive).
+     */
+    var SNAP_WAIT_MS = 5000;   // startAtSegment: how long a start seek waits for the first video data
+
+    function startAtSegment(slot, stream, startTime) {
+      if (slot.snapOff) slot.snapOff();
+      if (startTime != null || !(stream.info && stream.info.dynamic)) return;
+      var v = slot.v, p = slot.p, until = Date.now() + 30000, timer = null, base = framesOf(v), started = false;
+      // Only Shaka's start seek: before this load's first decoded frame (a count that restarts with the load, or one
+      // that carries on: Codex review 2026-11-29), never once it plays (Shaka makes no start seek when the playhead is
+      // already there, and a later automatic seek, a gap jump say, must not rewind what showed).
+      function decoded() { var n = framesOf(v); return n < base ? n : n - base; }
+      function armed() { return slot.snapOff === off && !slot.moved && Date.now() <= until && decoded() === 0; }
+      function on() {
+        // Any seek after Shaka's start seek, while it waits for the video data, ends it.
+        if (started) return off();
+        started = true;
+        if (!armed() || !p.isLive()) return off();
+        var t = v.currentTime, waited = 0;
+        (function look() {
+          timer = null;
+          if (!armed()) return off();
+          // The video buffer's own ranges: the element's can read empty while the TV takes in a large append (2160p
+          // TS). Its first range starts at the first segment's start even while only part of the segment is in.
+          var r = null;
+          try { r = (p.getBufferedInfo().video || []).filter(function (x) { return x.start <= t && t - x.start < 10; })[0]; } catch (e) { /* none */ }
+          if (!r) {
+            // An init segment (DASH, CMAF) can bring the start seek before the first video data: wait for it a while.
+            if ((waited += 100) <= SNAP_WAIT_MS) timer = setTimeout(look, 100);
+            else off();
+            return;
+          }
+          off();
+          if (t - r.start < 0.2) return;   // at its start already
+          diag('player.live_start', { from: Math.round(t * 10) / 10, back: Math.round((t - r.start) * 10) / 10 }, 'info');
+          v.currentTime = r.start + 0.02;
+        })();
+      }
+      function off() {
+        v.removeEventListener('seeking', on);
+        v.removeEventListener('playing', off);
+        if (timer) clearTimeout(timer);
+        timer = null;
+        if (slot.snapOff === off) slot.snapOff = null;
+      }
+      slot.snapOff = off;
+      v.addEventListener('seeking', on);
+      v.addEventListener('playing', off);
+    }
+
+    // reloadIfFrozen: checked every FROZEN_STEP until the first frame (at most FROZEN_UNTIL_MS); frozen once seen for
+    // FROZEN_MS in a row, or as long as a seek's decode-ahead up to FROZEN_MAX_MS (counted in steps, so a late timer
+    // only makes it later). Until the first frame, not 15 s: on a slow line the first segment came 14.5 s after the
+    // request and froze at 15.5 s, after the checks had stopped; the start watch gave up at 29 s and fell back to SDR
+    // (live Post-Race Show, 2026-11-29).
+    var FROZEN_STEP = 500, FROZEN_MS = 1500, FROZEN_MAX_MS = 4500, FROZEN_UNTIL_MS = 30000;
+
     /**
      * The first HDR video after the app starts can stay frozen on this TV (the screen switching to
      * HDR, presumably): data buffered, not one frame decoded. Loading it again starts it. The first
      * encrypted (cenc) video after the start stalls earlier, at readyState 1 (the browser's DRM
-     * starting up, presumably); loading it again plays it too (Mexico FP3 replay, 2026-10-31).
+     * starting up, presumably); loading it again plays it too (Mexico FP3 replay, 2026-10-31). Still seen on
+     * 2026-11-29: the app's own resume at launch froze 3 of 4 times (player_tm, readyState 1, seeking, 5-11 s
+     * buffered, 0 frames), starts the viewer made right after launch 0 of 5.
      */
     function reloadIfFrozen(slot, stream, startTime, gen) {
-      var done = false;
+      var done = false, ms = 0, since = -1;
       function frozen(ms) {
         var q = slot.v.getVideoPlaybackQuality ? slot.v.getVideoPlaybackQuality() : null;
-        if (done || gen !== generation || userPaused || !q || q.totalVideoFrames > 0) return false;
-        // At any check: seconds of data, ready to play, playing, and not one frame (the first player_tm start after
-        // launch, 2026-11-22: readyState 4, 5.8 s buffered, 0 frames; its reload then took 12 s, which the app's 25 s
-        // start watch only just allowed), or a seek stuck with data under the playhead (the TS start of 2026-11-19 and
-        // player_tm resumes, 2026-11-22: readyState 1, seeking, 17-23 s buffered around it, 0 frames for 26 s; seeking to
-        // the segment's start didn't help, loading again did; the data can come seconds after the 5 s check).
-        if (slot.v.readyState >= 4 && !slot.v.paused && bufferedAhead(slot.v) >= 4) return true;
-        if (stuckSeeking(slot.v)) return true;
+        if (!q || q.totalVideoFrames > 0) return false;
+        // Seconds of data, ready to play, playing, and not one frame (the first player_tm start after launch,
+        // 2026-11-22: readyState 4, 5.8 s buffered, 0 frames; its reload then took 12 s, which the app's 25 s start
+        // watch only just allowed), or a seek stuck with data under the playhead (the TS start of 2026-11-19 and
+        // player_tm resumes, 2026-11-22 and 2026-11-29: readyState 1, seeking, 5-23 s buffered around it, 0 frames for
+        // 26 s; seeking to the segment's start didn't help, loading again did; the data can come seconds after the
+        // start). cenc only once its licence is in: before, the data waits for the key.
+        // How long it must stay so (ms): a seek first decodes from its range's key frame up to the playhead, unshown,
+        // which a TV that doesn't count those frames (or a slower one) spends with 0 frames: at least that long, as
+        // video seconds at real time (this TV counts them: 3.9 s of 2160p in 1.2 s), but never past the old 5 s.
+        // A seek first, whatever readyState says while it decodes (Codex review 2026-11-29).
+        var licensed = !stream.cenc || slot.licensed;
+        var into = licensed ? stuckSeeking(slot.v) : -1;
+        if (into >= 0) return Math.max(FROZEN_MS, Math.min(FROZEN_MAX_MS, Math.ceil(into * 1000)));
+        if (licensed && !slot.v.seeking && slot.v.readyState >= 4 && !slot.v.paused && bufferedAhead(slot.v) >= 4) return FROZEN_MS;
         // At 5 s, as before: frozen unless still waiting for data (below readyState 3), except cenc (its DRM start-up).
-        return ms === 5000 && !(slot.v.readyState < 3 && !stream.cenc) ? 'now' : false;
+        if (ms < 5000 || fiveDone) return 0;
+        fiveDone = true;
+        return !(slot.v.readyState < 3 && !stream.cenc) ? 'now' : 0;
       }
-      // Seen at two checks in a row (2.5 s apart), so data that has only just come gets its chance to decode first;
-      // the 5 s rule as before.
-      var seen = 0;
-      [2500, 5000, 7500, 10000, 12500, 15000].forEach(function (ms) {
-        setTimeout(function () {
-          var stuck = frozen(ms);
-          if (stuck === 'now') return reload();
-          seen = stuck ? seen + 1 : 0;
-          if (seen >= 2) reload();
-        }, ms);
-      });
+      // Frozen for that long in a row: a healthy start decodes its first frames within ~0.4 s of having data (the TV,
+      // 2026-11-29), a frozen one never did (it waited 2.5-5 s for two checks before). The 5 s rule as before. Paused by
+      // the viewer: nothing counts until it plays.
+      var fiveDone = false;
+      setTimeout(function check() {
+        if (done || gen !== generation || framesOf(slot.v) > 0) return;
+        ms += FROZEN_STEP;
+        var need = userPaused ? 0 : frozen(ms);
+        if (need === 'now') return reload();
+        since = need ? (since < 0 ? ms : since) : -1;
+        if (since >= 0 && ms - since >= need) return reload();
+        if (ms < FROZEN_UNTIL_MS) setTimeout(check, FROZEN_STEP);
+      }, FROZEN_STEP);
       function reload() {
         done = true;
         reloadedAt = Date.now();
@@ -603,23 +610,25 @@ var Player = (function () {
         // reload at the old position played 17 s from the edge, ~10 s later than a start at LIVE, for the whole session).
         var atLive = startTime == null && !slot.moved && !!(stream.info && stream.info.dynamic);
         var at = atLive ? null : slot.v.currentTime > 0 ? slot.v.currentTime : startTime;
-        diag('player.frozen-reload', { hdr: !!stream.hdr, cenc: !!stream.cenc, readyState: slot.v.readyState, at: at, atLive: atLive });
+        diag('player.frozen-reload', { hdr: !!stream.hdr, cenc: !!stream.cenc, readyState: slot.v.readyState, at: at, atLive: atLive, ms: ms });
+        startAtSegment(slot, stream, at);
         slot.p.load(srcOf(stream), at == null ? null : at, mimeOf(stream)).then(function () {
           if (gen !== generation) return;
           // A new load starts on the stream's default tracks (French subtitles on F1's replays).
           applyPrefs(slot.p, stream);
           if (userPaused) return;
-          slot.v.play().catch(function () {});
+          playVideo(slot.v).catch(function () {});
           keepPlaying(slot.v, 5000);
         }).catch(function () { /* the start watch in app.js falls back to SDR */ });
       }
     }
 
+    /** Seeking with ≥2 s of data from the playhead on: how far into that range the playhead lies (s); else -1. */
     function stuckSeeking(v) {
       var b = v.buffered;
-      if (!v.seeking || !b) return false;
-      for (var i = 0; i < b.length; i++) if (b.start(i) <= v.currentTime && b.end(i) - v.currentTime >= 2) return true;
-      return false;
+      if (!v.seeking || !b) return -1;
+      for (var i = 0; i < b.length; i++) if (b.start(i) <= v.currentTime && b.end(i) - v.currentTime >= 2) return v.currentTime - b.start(i);
+      return -1;
     }
 
     /** Seconds buffered from the playhead on, in the range that holds it (a later range past a gap doesn't count). */
@@ -662,12 +671,23 @@ var Player = (function () {
       });
     }
 
+    /**
+     * video.play() as a promise: before Chromium 50 (Tizen 3, 2017 TVs) it returns nothing, and `.play().catch` threw
+     * (UN55MU6100, 2026-11-29: keepPlaying's first retry threw, so a cancelled play() was never retried; its live
+     * start took 20 s).
+     */
+    function playVideo(v) {
+      var r;
+      try { r = v.play(); } catch (e) { return Promise.reject(e); }
+      return r && typeof r.then === 'function' ? r : Promise.resolve();
+    }
+
     /** Unloading the old player can pause the new one. Resume unless the viewer paused it. */
     function keepPlaying(v, ms, beforeSwap) {
       var until = Date.now() + (ms || 2500);
       (function check() {
         if ((!beforeSwap && V() !== v) || userPaused || Date.now() > until) return;
-        if (v.paused) v.play().catch(function () {});
+        if (v.paused) playVideo(v).catch(function () {});
         setTimeout(check, 150);
       })();
     }
@@ -691,7 +711,7 @@ var Player = (function () {
           v.muted = false;
           return;
         }
-        if (v.paused) v.play().catch(function () {});
+        if (v.paused) playVideo(v).catch(function () {});
         setTimeout(check, 100);
       })();
     }
@@ -707,9 +727,14 @@ var Player = (function () {
         next.grid = !!stream.grid;   // its own place (the outgoing one keeps its own until it is hidden)
         placeSlot(next);
         next.v.muted = true;
+        next.moved = false;
+        next.licensed = false;
+        startAtSegment(next, stream, startTime);
         return next.p.load(srcOf(stream), startTime == null ? null : startTime, mimeOf(stream));
       };
-      swapping = true;
+      // Compared with the generation, so a switch that BACK or a newer load cancelled no longer hides the end of the
+      // video (it was a flag, left set until the next switch finished: no up-next, no "broadcast ended").
+      swapping = gen;
       var started = stream.grid && stream.grid.player === 'shaka' ? gridReady(stream, startTime).then(function () { mine(); return start(); }) : start();
       return started.then(function () {
         mine();
@@ -722,7 +747,7 @@ var Player = (function () {
         next.v.style.zIndex = '1';
         next.v.classList.remove('hidden');
         // Bounded like loadSlot's: whenPlaying below decides.
-        return Promise.race([next.v.play().catch(function () { /* paused by the TV; whenPlaying retries below */ }),
+        return Promise.race([playVideo(next.v).catch(function () { /* paused by the TV; whenPlaying retries below */ }),
           new Promise(function (r) { setTimeout(r, 3000); })]);
       }).then(function () {
         mine();
@@ -733,7 +758,7 @@ var Player = (function () {
         var paused = userPaused;   // paused before or during the switch: the new feed stays paused
         next.v.muted = paused;
         cur = 1 - cur;
-        swapping = false;
+        swapping = 0;
         stopCaptions(old);
         startCaptions(next, stream);
         old.v.classList.add('hidden');
@@ -743,7 +768,7 @@ var Player = (function () {
         if (!paused) keepPlaying(next.v);
       }, function (err) {
         if (gen === generation) {
-          swapping = false;
+          swapping = 0;
           next.v.classList.add('hidden');
           next.p.unload();
           old.v.style.zIndex = '';
@@ -792,7 +817,7 @@ var Player = (function () {
     /*
      * The quality a switch shows the new feed in first, before ABR's choice for it (firstPick). 540p started fastest
      * (~1.5 MB a segment) but looked bad on a 4K TV for the seconds until the step up (user, 2026-11-23): 1080p
-     * (~4.3 MB a 5.76 s HLG segment) when it is prepared or the line fetches it in FIRST_WITHIN seconds; that took
+     * (~4.3 MB a 5.76 s HLG segment) when the line fetches it in FIRST_WITHIN seconds; that took
      * ~3.5 s at 10 Mbit/s (the same evening), so a slower line starts lower, 540p at the lowest.
      */
     var FIRST_HEIGHT = 1080, FIRST_WITHIN = 1.5;
@@ -807,8 +832,7 @@ var Player = (function () {
     function firstPick(slot, k, want) {
       var p = slot.p, codec = keptCodec(p), top = comboPick(p, k, want, FIRST_HEIGHT, codec);
       var ref = top && segmentAt(slot, top);
-      // Prepared (in memory, not still downloading: that could take longer than the budget): no download at all.
-      if (!top || (ref && Ahead.ready(ref.getUris()[0]))) return top;
+      if (!top) return top;
       var est = 0;
       try { est = p.getStats().estimatedBandwidth || 0; } catch (e) { est = 0; }
       // The segment's own length when known (F1's: 5.76 s).
@@ -841,14 +865,14 @@ var Player = (function () {
       // alone isn't enough (a sound flush seeks too), nor a frame count (the old feed's frames count).
       var oldEnd = videoEnd(p, v), gone = false, fRefill = null, ended = false, lastF = f0;   // ended: ABR back on (finish)
       // The streams that change (Shaka keeps a stream that stays, e.g. a sound two feeds share): their downloads in
-      // flight are cancelled, as are prefetches not of the new feed's (its files live beside its playlists).
+      // flight are cancelled.
       var was = variantOf(p, activeTrack(p)), next = variantOf(p, low), outgoing = [];
       if (was && next && was.video !== next.video) outgoing.push(was.video);
       if (was && next && was.audio && was.audio !== next.audio) outgoing.push(was.audio);
-      var dirs = feedDirs(slot, k), before = slot.combo;
+      var before = slot.combo;
       try {
         slot.combo = { uri: before.uri, k: k, info: before.info };
-        Ahead.abortFor(slot, outgoing, function (uri) { return dirs.some(function (d) { return uri.indexOf(d) === 0; }); });
+        Ahead.abortFor(slot, outgoing);
         p.configure('abr.enabled', false);
         slot.abr.setFeed(k, next && next.audio);
         // Capped from the start: a sound codec change sets up a new MediaSource, where Shaka chooses the quality again
@@ -925,35 +949,11 @@ var Player = (function () {
     }
     function activeTrack(p) { return p.getVariantTracks().filter(function (t) { return t.active; })[0] || null; }
     function variantOf(p, track) { return track ? p.getManifest().variants.filter(function (x) { return x.id === track.id; })[0] || null : null; }
-    function feedInfo(slot, k) { return ((slot.combo && slot.combo.info.feeds) || []).filter(function (f) { return f.k === k; })[0] || null; }
-    function feedDirs(slot, k) {
-      var info = feedInfo(slot, k);
-      return info ? info.variants.map(function (x) { return x.uri.slice(0, x.uri.lastIndexOf('/') + 1); }) : [];
-    }
-    /** Feed k's video playlist at `height` in the codec family of `codecs` (F1's web masters have H.264 and HEVC). */
-    function videoPlaylist(slot, k, height, codecs) {
-      var info = feedInfo(slot, k), fam = function (c) { return String(c || '').slice(0, 4).replace('hev1', 'hvc1').replace('avc3', 'avc1'); };
-      var at = info ? info.variants.filter(function (x) { return x.height === height; }) : [];
-      var same = at.filter(function (x) { return !codecs || !x.video || fam(x.video) === fam(codecs); });
-      return ((same[0] || at[0]) || {}).uri;
-    }
-    /** The sound playlist of feed k a track plays: by its language and channels (F1 LIVE: stereo and 5.1 English). */
-    function soundPlaylist(slot, k, track) {
-      var info = feedInfo(slot, k);
-      if (!info) return null;
-      var key = Object.keys(info.audio).filter(function (x) { return x === track.language || sameLang(x, track.language); })[0];
-      var list = key ? info.audio[key] : null;
-      if (!list || !list.length) return null;
-      var same = list.filter(function (x) { return x.channels === (track.channelsCount || 2); })[0];
-      return (same || list[0]).uri;
-    }
-
     /*
      * Feeds made ready for an instant switch: exactly what a switch to them would play first (comboPick with the sound
      * the app says that feed plays: team radio on an onboard), its playlists parsed (Shaka parses a playlist only when
-     * first chosen: 0.4-0.7 s each here, and drops it when it switches away from a stream). The first item (the feed just
-     * left, the likeliest way back) also gets its init, key and the two segments at the playhead in Ahead, refreshed
-     * while it stays ready (~6 Mbit/s at 1080p); the other only its playlists. One playlist at a time.
+     * first chosen: 0.4-0.7 s each here, and drops it when it switches away from a stream). Playlists only, one at a time:
+     * no segments of other feeds (see Ahead).
      */
     var prep = { items: [], gen: 0, timer: null, parses: [], left: null, leftAudio: null };
     function comboPrepare(items) {
@@ -965,7 +965,7 @@ var Player = (function () {
         list.unshift({ k: prep.left, audio: prep.leftAudio || null });
       } else if (prep.left != null) list.sort(function (a, b) { return (b.k === prep.left) - (a.k === prep.left); });
       var seen = {};
-      // Two at most (the feed left and one more): only the first gets segments (~6 Mbit/s at 1080p beside 2160p's ~18).
+      // Two at most: the feed left and one more.
       prep.items = list.filter(function (x) { if (x.k < 0 || x.k === slot.combo.k || seen[x.k]) return false; seen[x.k] = true; return true; }).slice(0, 2);
       var g = ++prep.gen;
       clearTimeout(prep.timer);
@@ -974,91 +974,45 @@ var Player = (function () {
         if (g !== prep.gen || slots[cur] !== slot || !slot.combo) return;
         var item = queue.shift();
         if (!item) return refreshLater(g, slot);
-        // Playlists always (a small download, then the page's CPU); segments only with room to spare: playback itself
-        // comes first (Shaka's ABR doesn't see these downloads).
-        readyFeed(slot, item, g, item === prep.items[0] && bufferedAhead(slot.v) >= 10).then(function () { setTimeout(next, 300); }, function () { setTimeout(next, 300); });
+        readyFeed(slot, item, g).then(function () { setTimeout(next, 300); }, function () { setTimeout(next, 300); });
       })();
     }
     function refreshLater(g, slot) {
       if (!prep.items.length) return;   // nothing to keep ready
       prep.timer = setTimeout(function () {
         if (g !== prep.gen || slots[cur] !== slot || !slot.combo) return;
-        // Not while paused: nothing moves (and a seek re-asks). Playlists Shaka dropped meanwhile are read again; the
-        // feed just left keeps its next segments while there is room to spare.
+        // Not while paused: nothing moves (and a seek re-asks). Playlists Shaka dropped meanwhile are read again.
         if (slot.v.paused) return refreshLater(g, slot);
-        var spare = bufferedAhead(slot.v) >= 10;
-        prep.items.reduce(function (c, item, n) { return c.then(function () { return readyFeed(slot, item, g, n === 0 && spare).catch(function () {}); }); }, Promise.resolve())
+        prep.items.reduce(function (c, item) { return c.then(function () { return readyFeed(slot, item, g).catch(function () {}); }); }, Promise.resolve())
           .then(function () { refreshLater(g, slot); });
       }, 4000);
     }
 
     /** What a switch to feed item.k would play first: { track, video, audio } (Shaka's manifest streams). */
+    // The same choice a switch makes (firstPick: 1080p, or lower when the line can't fetch it in time), so what is
+    // parsed ahead is what the switch then plays (Codex review 2026-11-29).
     function firstStreams(slot, item) {
-      var t = comboPick(slot.p, item.k, item.audio || Settings.get('audio'), FIRST_HEIGHT, keptCodec(slot.p));
+      var t = firstPick(slot, item.k, item.audio || Settings.get('audio'));
       var variant = variantOf(slot.p, t);
       return variant ? { track: t, video: variant.video, audio: variant.audio } : null;
     }
 
-    /**
-     * Makes feed item.k ready (see above): its playlists, and with `segments` its first files in Ahead; stops at any
-     * step once `g` is no longer the current preparation.
-     */
-    function readyFeed(slot, item, g, segments) {
+    /** Makes feed item.k ready (see above): its playlists; stops once `g` is no longer the current preparation. */
+    function readyFeed(slot, item, g) {
       var alive = function () { return g === prep.gen && slots[cur] === slot && !!slot.combo; };
       var first = firstStreams(slot, item);
       if (!first || !alive()) return Promise.resolve();
-      var lists = [{ stream: first.video, playlist: videoPlaylist(slot, item.k, first.track.height, first.video && first.video.codecs) }];
-      if (first.audio) lists.push({ stream: first.audio, playlist: soundPlaylist(slot, item.k, first.track) });
-      return lists.reduce(function (chain, x) {
+      return [first.video, first.audio].reduce(function (chain, stream) {
         return chain.then(function () {
-          if (!x.stream || !alive()) return null;
-          if (x.stream.segmentIndex) return segments ? fetchAhead(slot, x.stream, x.playlist, 2, alive) : null;
+          if (!stream || stream.segmentIndex || !alive()) return null;
           // Parsed again when Shaka dropped it (after switching away from it).
           var t0 = Date.now();
-          return x.stream.createSegmentIndex().then(function () {
+          return stream.createSegmentIndex().then(function () {
             prep.parses.push(Date.now() - t0);
             if (prep.parses.length > 8) prep.parses.shift();
-            return alive() && segments ? fetchAhead(slot, x.stream, x.playlist, 2, alive) : null;
           });
         });
       }, Promise.resolve());
-    }
-
-    /**
-     * Puts `count` segments of `stream` from the playhead on, its init and (AES-128) key into Ahead, while `alive()`.
-     * Whole files only (Ahead answers by address). Shaka exposes no init reference (its field names are minified; only
-     * SegmentReference's getters are exported), so the init and key addresses come from the stream's own playlist
-     * (`playlist`, read once per slot).
-     */
-    function fetchAhead(slot, stream, playlist, count, alive) {
-      var idx = stream.segmentIndex, pos = idx && idx.find(slot.v.currentTime), refs = [];
-      if (pos == null || !alive()) return Promise.resolve();
-      var whole = function (r) { return !!r && !((r.getStartByte ? r.getStartByte() : 0) > 0) && (r.getEndByte ? r.getEndByte() : null) == null; };
-      for (var n = 0; n < (count || 2); n++) { var r = idx.get(pos + n); if (whole(r)) refs.push(r); }
-      if (!refs.length) return Promise.resolve();
-      var jobs = refs.map(function (x) { return Ahead.fetchInto(x.getUris()[0], false); });
-      if (playlist) jobs.push(extrasOf(slot, playlist).then(function (extra) {
-        if (!alive()) return null;
-        var more = [];
-        if (extra.init) more.push(Ahead.fetchInto(extra.init, true));
-        // F1's key server only, with the account's tokens (as the slot's request filter adds them).
-        // redirect 'error': the tokens never follow a redirect elsewhere (as hdr.js tmGrid's key requests).
-        if (extra.key && /^https:\/\/f1tv\.formula1\.com\//.test(extra.key)) more.push(Ahead.fetchInto(extra.key, true, { headers: slot.keyHeaders || {}, redirect: 'error' }));
-        return Promise.all(more);
-      }));
-      return Promise.all(jobs);
-    }
-
-    /** The init (EXT-X-MAP, whole files only) and AES-128 key addresses of a media playlist, read once per slot. */
-    function extrasOf(slot, playlist) {
-      var extras = slot.extras = slot.extras || {};
-      if (extras[playlist]) return extras[playlist];
-      return (extras[playlist] = fetch(playlist).then(function (res) { return res.ok ? res.text() : ''; }).then(function (text) {
-        var map = /^#EXT-X-MAP:(.*)$/m.exec(text), uri = map && /URI="([^"]+)"/.exec(map[1]);
-        var key = /^#EXT-X-KEY:.*METHOD=AES-128.*URI="([^"]+)"/m.exec(text);
-        return { init: uri && !/BYTERANGE=/.test(map[1]) ? new URL(uri[1], playlist).toString() : null,
-          key: key ? new URL(key[1], playlist).toString() : null };
-      }).catch(function () { delete extras[playlist]; return { init: null, key: null }; }));
     }
 
     // Slots whose Shaka player didn't finish unloading in time (see unload): replaced before the next load.
@@ -1073,8 +1027,7 @@ var Player = (function () {
       prep.left = null;
       prep.leftAudio = null;
       clearTimeout(prep.timer);
-      Ahead.clear();
-      slots.forEach(function (s) { s.combo = null; s.extras = null; stopCaptions(s); });
+      slots.forEach(function (s) { s.combo = null; stopCaptions(s); if (s.snapOff) s.snapOff(); });
       slots.forEach(function (s) { s.v.classList.add('hidden'); s.v.style.zIndex = ''; });
       // Shaka's unload has been seen never to finish on the TV (2026-11-11, switching to a multiview): the next load
       // waits for it (Player.unload's teardown), so it gets 10 s; then the next load goes on, and a Shaka load first
@@ -1145,7 +1098,7 @@ var Player = (function () {
       // The viewer's pause counts even while showFrame plays a switched-to feed until it has a picture.
       paused: function () { return userPaused || V().paused; },
       viewerPaused: function () { return userPaused; },
-      play: function () { userPaused = false; V().play(); },
+      play: function () { userPaused = false; playVideo(V()).catch(function () { /* refused: still paused, as the OSD shows */ }); },
       pause: function () { userPaused = true; slots[cur].moved = true; V().pause(); },
       snapshot: snapshot
     };
@@ -1228,10 +1181,11 @@ var Player = (function () {
     function onDrm(type, data) {
       if (!data) return;
       if (data.name === 'Challenge') {
-        var g = openGen;
-        fetch(stream.licenseUrl, {
+        var g = openGen, s = stream;
+        if (!s) return;   // unloaded meanwhile
+        fetch(s.licenseUrl, {
           method: 'POST',
-          headers: stream.licenseHeaders || {},
+          headers: s.licenseHeaders || {},
           body: b64ToBytes(data.challenge)
         }).then(function (res) {
           if (!res.ok) {
@@ -1249,6 +1203,8 @@ var Player = (function () {
           try { av.setDrm('WIDEVINE_CDM', 'widevine_license_data', param); }
           catch (e) { emit('error', 'Licence install: ' + (e && e.message || e), { code: 'DRM_ERROR', platform: null }); }
         }).catch(function (e) {
+          // The licence of a stream that was left: the error belongs to it, not to whatever plays now.
+          if (g !== openGen) return;
           if (typeof DiagUpload !== 'undefined') DiagUpload.apiFailed('playback_license', e.status || null, 0);
           emit('error', 'License: ' + e.message, { code: 'DRM_ERROR', platform: null });
         });
@@ -1366,7 +1322,19 @@ var Player = (function () {
       try { av.close(); } catch (e) { /* already closed */ }
     }
 
+    /*
+     * AVPlay's own exceptions while it opens and prepares (a WebAPIException, maybe a native TypeError) are AVPlay's:
+     * tagged here, so js/failure.js never takes one for an exception of the app's own ('bug', which Caps doesn't learn).
+     */
     function open(s, url) {
+      return openNow(s, url).catch(function (e) {
+        if (e && typeof e === 'object' && !e.diag && !e.failure && e.code == null && e.message !== 'cancelled') {
+          e.diag = Failure.avError(e.name || e.message || e);
+        }
+        throw e;
+      });
+    }
+    function openNow(s, url) {
       clearTimeout(stallTimer);
       isPaused = false;
       posMs = 0;
@@ -1469,11 +1437,19 @@ var Player = (function () {
             started = true;
             heard();
             diagTrail('avplay.prepared', { ms: Date.now() - openedAt, silence: silence, grid: !!s.grid });
-            var d = av.getDuration();
-            live = s.info ? s.info.dynamic : (!!s.live || !d || d <= 0);
-            selectAudio(wantedAudio(s));
-            // Live streams start where the manifest's presentation delay puts them (see StreamProxy.manifest).
-            av.play();
+            // AVPlay throws on a state it doesn't like (Tizen 9 refused a track choice while READY). Thrown here, in its
+            // callback, it reached nobody and the load never settled: the watchdog above was already cleared.
+            try {
+              var d = av.getDuration();
+              live = s.info ? s.info.dynamic : (!!s.live || !d || d <= 0);
+              selectAudio(wantedAudio(s));
+              // Live streams start where the manifest's presentation delay puts them (see StreamProxy.manifest).
+              av.play();
+            } catch (e) {
+              var failed = new Error('Could not start stream: ' + ((e && (e.name || e.message)) || e));
+              failed.diag = Failure.avError(e && typeof e === 'object' && e.name ? e.name : e);
+              return reject(failed);
+            }
             ensurePlaying(s);
             applyAudioWhenPlaying(s);
             applyTextWhenPlaying(s);
@@ -1783,27 +1759,17 @@ var Player = (function () {
 
   /*
    * Engines that can't play again until the app restarts: the app leaves their ways out (app.js wayOpen) and learns
-   * nothing from them meanwhile. AVPlay: its preparation hung twice (app.js recover). Shaka: once Samsung's EMSS (the
-   * H.264 multiview's small feeds, js/mvsoft.js) had a source, the browser's MediaSource never opens again in this app
-   * process: a new one fails at once (MEDIA_ERR_SRC_NOT_SUPPORTED), a page reload keeps that, an app restart clears it
-   * (QE55Q77A, Tizen 6, 2026-11-25; any EMSS mode, also a source destroyed unused). sessionStorage lives exactly as long
-   * (kept over a reload, empty after a restart), so such a loss is kept there.
+   * nothing from them meanwhile. AVPlay: its preparation hung twice (app.js recover). Held for this page only.
    */
-  var LOST_KEY = 'f1tv.engines.lost';
-  function lostKept() {
-    try { return JSON.parse(sessionStorage.getItem(LOST_KEY) || '{}') || {}; } catch (e) { return {}; }
-  }
-  var lost = lostKept();
-  function engineLost(name, overReload) {
-    lost[name] = true;
-    if (!overReload) return;
-    try { var kept = lostKept(); kept[name] = true; sessionStorage.setItem(LOST_KEY, JSON.stringify(kept)); } catch (e) { /* this page only */ }
-  }
+  var lost = {};
+  function engineLost(name) { lost[name] = true; }
   function engineOpen(name) { return !lost[name]; }
 
   function init(videoEl, avEl) {
     els.video = videoEl;
     els.av = avEl;
+    setInterval(screenSaver, SAVER_MS);
+    document.addEventListener('visibilitychange', screenSaver);
     return ShakaEngine.init();
   }
 
@@ -1864,6 +1830,29 @@ var Player = (function () {
       engineName = engine === AvEngine ? 'avplay' : 'shaka';
       return engine.load(stream, startTime);
     });
+  }
+
+  /*
+   * The TV's screensaver, as Samsung asks of apps that play video (webapis.appcommon.setScreenSaver): held off while
+   * the picture moves, allowed once it stood still for a check (paused, ended, failed, stopped, loading) and at once
+   * when the app goes to the background (its scripts are paused there). Judged by that outcome every SAVER_MS rather
+   * than by play/pause/error events, which stuck or flickered (Codex review). The TV's own timer (its "Auto Protection
+   * Time" setting) is far longer than a check, so a feed switch that allows it for a moment is never seen. The TV is
+   * told only when the wish changes.
+   */
+  var SAVER_MS = 10000, saverOff = false, saverPos = null;
+  function screenSaver() {
+    var pos = null;
+    try { if (engine && !document.hidden && !engine.paused()) pos = engine.position(); } catch (e) { pos = null; }
+    var off = pos != null && saverPos != null && pos !== saverPos;
+    saverPos = pos;
+    if (off === saverOff) return;
+    saverOff = off;
+    try {
+      var ac = webapis.appcommon, st = ac.AppCommonScreenSaverState;
+      ac.setScreenSaver(off ? st.SCREEN_SAVER_OFF : st.SCREEN_SAVER_ON, null,
+        function (e) { diag('player.screensaver', { off: off, failed: String(e && (e.name || e.code) || e) }, 'warn'); });
+    } catch (e) { /* not on this TV (or a browser) */ }
   }
 
   // The engine's unload still under way: a second unload (or the next load) waits for it too, so a player still

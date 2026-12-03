@@ -41,6 +41,20 @@ test('http turns error answers into errors with the API message and status', asy
   await assert.rejects(other.http('https://f1tv.formula1.com/x'), /HTTP 502/);
 });
 
+test('an F1 TV request that never answers fails after 20 s as a network problem (it held the app\'s start)', async () => {
+  const timers = [];
+  const { F1Api } = api(() => HANG, { setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {} });
+  const asked = F1Api.page(395).then(() => 'answered', (e) => e);
+  await new Promise((r) => setImmediate(r));
+  const deadline = timers.find((t) => t.ms >= 15000 && t.ms <= 30000);
+  assert.ok(deadline, 'a deadline is set');
+  deadline.fn();
+  const e = await asked;
+  assert.match(String(e && e.message), /no answer/);
+  assert.equal(e.failure, 'transient');
+  assert.equal(e.diag.code, 'NETWORK_ERROR');
+});
+
 test('refreshConfig takes the API versions from the config, ignoring malformed ones', async () => {
   const { F1Api } = api(() => ({ body: { apiConfig: { playAPIVersion: '3.1', videoAPIVersion: '4/../evil' } } }));
   await F1Api.refreshConfig();

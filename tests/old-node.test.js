@@ -90,18 +90,3 @@ test('hex and latin1 bytes without Buffer.from read as Buffer.from does, odd or 
   }
   for (const s of ['iso6cmfc', 'video\0', 'éĀ']) assert.deepEqual([...node4(() => st.fromLatin1(s))], [...Buffer.from(s, 'latin1')], s);
 });
-
-test('the H.264 multiview route answers a view\'s own bytes with this Node\'s, Node 4.4\'s and Node 4.5-5.9\'s Buffer', () => {
-  const route = require('../app/service/stitchx/helper-route.js');
-  const sent = [];
-  const r = route({ fetchAll() {}, send: (res, status, body) => sent.push(body), toBuf: (t) => t, f1Cdn: () => true, port: 0 });
-  const whole = new Uint8Array([9, 9, 1, 2, 3, 9]), s = { init: { video: whole.subarray(2, 5), audio: whole } };
-  const answer = () => { sent.length = 0; r.get({}, s, 'init.mp4', 'g'); r.get({}, s, 'audio-init.mp4', 'g'); return sent.map((b) => [Buffer.isBuffer(b), ...b]); };
-  const want = [[true, 1, 2, 3], [true, 9, 9, 1, 2, 3, 9]];
-  assert.deepEqual(answer(), want);
-  assert.deepEqual(node4(answer), want, 'Node 4.4: Buffer.from is Uint8Array.from');
-  // Node 4.5-5.9: Buffer.from(arrayBuffer, offset, length) ignored offset and length (the whole buffer came out).
-  const from = Buffer.from;
-  Buffer.from = function (x, ...rest) { return x instanceof ArrayBuffer ? from.call(Buffer, x) : from.call(Buffer, x, ...rest); };
-  try { assert.deepEqual(answer(), want, 'Node 4.9'); } finally { Buffer.from = from; }
-});

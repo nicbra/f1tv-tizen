@@ -191,9 +191,8 @@ build step or framework. Source files live in `app/`:
 - **Multiview (2025+ HEVC):** `service/stitch-hevc.js` combines the feeds' HEVC tiles side by side
   into one picture played by AVPlay or Shaka (`js/layouts.js` defines the layouts).
 - **Multiview (2018–2024 H.264):** H.264 has no tiles, so the main feed plays on AVPlay while
-  `service/stitchx/` interleaves the small feeds into one stream (each frame tagged in an extra
-  coded row). `js/mvsoft.js` decodes that stream in software in step with the main feed, and
-  `js/mvsoft-worker.js` draws each feed into a WebGL canvas while preserving source colour metadata.
+  `js/mvsoft.js` decodes the small feeds in software with our own decoder (`native/f1dec`, WebAssembly, one worker
+  per feed) and draws them in step with the main feed (`js/mvdraw-worker.js`).
 
 ## Building it yourself
 

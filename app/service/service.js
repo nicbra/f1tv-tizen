@@ -12,7 +12,6 @@
  *       official video, with that video's current SegmentTimeline; &notext=1 drops subtitle sets
  *   GET /log -> the last requests (kind, CDN host, status, time, error; no paths or tokens), for diagnosis
  *   POST /stitch/<id> { kind: 'hevc', ... } -> an HEVC multiview grid (stitch-hevc.js)
- *   POST /stitch/<id> { kind: 'h264x', ... } -> an H.264 replay's small multiview feeds interleaved (stitchx/)
  */
 'use strict';
 
@@ -531,21 +530,11 @@ function buildGrid(body, cb) {
   }, 2, ua, live || ts);
 }
 
-var stitches = {};   // id -> { kind, feeds, count, init, cfg, cache, at } (and mpd for the H.264 stack)
+var stitches = {};   // id -> { kind, feeds, count, init, cfg, cache, at }
 
-/*
- * POST /stitch/<id> { kind: 'h264x', feeds: [{ playlist }], interleave: true, feedTag: true, ... } (stitchx/helper-route.js):
- * an H.264 replay's small multiview feeds (2018-2024 have no HEVC) as ONE stream of their frames one after another, each
- * picture marked with its feed; the app decodes it with Samsung's software decoder beside the big feed on AVPlay
- * (js/mvsoft.js). GET /stitch/<id>/init.mp4 and /<n>.m4s give it, segments built on demand like the HEVC grids'.
- */
 // The TV's Node lacks these ES2015 helpers.
 if (!Object.assign) Object.assign = function (t) { for (var i = 1; i < arguments.length; i++) { var o = arguments[i]; if (o) for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) t[k] = o[k]; } return t; };
 if (!Array.prototype.fill) Array.prototype.fill = function (v) { for (var i = 0; i < this.length; i++) this[i] = v; return this; };
-var stitchx = null, stitchxError = null;
-try { stitchx = require('./stitchx/helper-route.js')({ fetchAll: fetchAll, send: send, toBuf: toBuf, f1Cdn: f1Cdn, port: PORT, stitches: stitches,
-  failureSite: failureSite }); }
-catch (e) { stitchxError = String(e && e.message || e); console.log('stitchx unavailable: ' + stitchxError); }
 
 /**
  * Fetches all urls in parallel. F1's CDN sometimes refuses one of a burst (HTTP 403, Mexico 2026 grids)
@@ -627,13 +616,11 @@ function stitchRequest(req, res, u) {
     }
     if (what === 'layout') return hevcRegridPost(res, id, body);
     if (body.kind === 'hevc') return hevcGridPost(res, id, body);
-    if (body.kind === 'h264x') return stitchx ? stitchx.post(res, id, body) : send(res, 501, toBuf('stitchx unavailable: ' + stitchxError));
-    return send(res, 400, toBuf('need kind hevc or h264x'));
+    return send(res, 400, toBuf('need kind hevc'));
   }
   var s = stitches[id];
   if (!s || !what) return send(res, 404, toBuf('not found'));
   s.at = Date.now();
-  if (s.kind === 'h264x') return stitchx.get(res, s, what, id);
   if (what === 'mpd') return send(res, 200, s.mpd, 'application/dash+xml');
   if (what === 'master.m3u8') {
     if (!s.master) return send(res, 404, toBuf('not found'));
@@ -645,6 +632,9 @@ function stitchRequest(req, res, u) {
   var number = parseInt(what, 10);
   if (!(number >= 0 && number < s.count)) return send(res, 404, toBuf('no such segment'));
   s.asked = number;   // where the player is: the background fetches follow it (a seek back included)
+  // Also when this one is ready already: a request answered from the cache started nothing ahead, so every third
+  // segment was built while the player waited (QE55Q77A, Big + 2, 2026-12-02).
+  setTimeout(function () { aheadOf(s, number + 1); }, 0);
   segmentFor(s, number, function (status, body, timing) {
     res.f1 = timing;
     send(res, status, body, status === 200 ? 'video/mp4' : 'text/plain', status === 200 ? null : timing && timing.site);
@@ -756,9 +746,11 @@ function segmentFor(s, number, cb) {
   fetchAll(segUrls, function (err, segs) {
     timing.fetchMs = Date.now() - t0;
     if (err) return answer(502, toBuf(String(err)));
-    // player_tm grids: Shaka asks for one segment at a time, and fetching four feeds takes most of a segment's
-    // length, so the next one's fetch starts now, while this one is unpacked and stitched (two ahead at most).
-    if (s.ts && number + 1 <= s.asked + 2) setTimeout(function () { aheadOf(s, number + 1); }, 0);
+    // The player asks for one segment at a time, and fetching the feeds takes most of a segment's length, so the next
+    // one's fetch starts now, while this one is stitched (two ahead at most). Every kind of grid: clear HEVC grids were
+    // built only when asked, fetch then stitch, and a Tizen 5.5 TV (Node 4) fell behind after ~30 s, buffering in every
+    // multiview (#6, 2026-11-30); player_tm grids already did this.
+    if (number + 1 <= s.asked + 2) setTimeout(function () { aheadOf(s, number + 1); }, 0);
     var out, t1 = Date.now();
     try {
       if (s.ts) {
@@ -780,11 +772,16 @@ function segmentFor(s, number, cb) {
   }, 0, s.ua, s.live);
 }
 
-/** Builds segment `number` in the background unless it is kept or being built already. */
+/**
+ * Builds the first segment from `number` on, up to two ahead of the player, that isn't kept already; none while one is
+ * being built (its fetch goes on to the next when done): one background build at a time.
+ */
 function aheadOf(s, number) {
-  if (!(number < s.count) || number > s.asked + 2 || s.pending && s.pending[number] || s.cache.some(function (c) { return c.number === number; })) return;
   if (Object.keys(stitches).every(function (k) { return stitches[k] !== s; })) return;   // replaced meanwhile
-  segmentFor(s, number, function () {});
+  for (var n = number; n < s.count && n <= s.asked + 2; n++) {
+    if (s.pending && s.pending[n]) return;
+    if (!s.cache.some(function (c) { return c.number === n; })) return segmentFor(s, n, function () {});
+  }
 }
 
 /**

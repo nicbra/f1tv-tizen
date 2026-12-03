@@ -2551,6 +2551,7 @@
   var loadingFeed = false;   // a playFeed load is running
   var feedTarget = null;     // the feed that load is for (set at once: feedsCtx.index follows only after the session check)
   var feedLoadSeq = 0;       // only the current load may release the queue
+  var feedLoads = 0;         // every loadFeed call: only the newest may go on to play or to recover
   var feedLoadTimer = null;  // bounds how long a load can hold the queue
   var playerExits = 0;       // counts leavePlayer calls: a load that outlives one was abandoned by the viewer
   var queuedFeed = null;     // the latest request made meanwhile: [i, opts]
@@ -2613,15 +2614,13 @@
 
   /**
    * A way this video may still try: not off for it, not ruled out on this TV, its engine able to play in this app run
-   * (Player.engineOpen: AVPlay after two hung preparations, Shaka after the H.264 multiview's software decoding).
+   * (Player.engineOpen: AVPlay after two hung preparations).
    */
   function wayOpen(way) { return engineUp(way) && !isOff(way) && pathUsable(way); }
 
   /** The way's engine can still play until the app restarts (H.264 multiview's big feed plays on AVPlay: js/ways.js). */
   function engineUp(way) { return Player.engineOpen(Ways.engine(way)); }
 
-  /** Some engine can still play in this app run: AVPlay stuck and Shaka lost too leave only a restart. */
-  function engineLeft() { return Player.engineOpen('avplay') || Player.engineOpen('shaka'); }
   var RESTART_STUCK = 'The TV\'s video player is stuck. Restart the app to continue where you were.';
 
   /**
@@ -2933,7 +2932,8 @@
     stream.capsFailed = true;
     if (stream.combo && !stream.grid) { setOff('combo'); return 'combo'; }
     // A grid on Shaka with its 5.1: stereo once before anything is held against the grid (GRID51), nothing learned.
-    if (stream.surround && stream.grid && !surroundOnAvplay(stream) && !isOff(GRID51) && cause !== 'transient' && cause !== 'content' && cause !== 'stuck') {
+    var ours = cause === 'content' || cause === 'bug';   // the video's or the app's: nothing learned about the TV
+    if (stream.surround && stream.grid && !surroundOnAvplay(stream) && !isOff(GRID51) && cause !== 'transient' && !ours && cause !== 'stuck') {
       setOff(GRID51);
       return GRID51;
     }
@@ -2949,9 +2949,9 @@
       return 'again';
     }
     // Its engine can't play in this app run (Player.engineLost): that says nothing about the way on this TV.
-    if (cause !== 'content' && (engineUp(way) || cause === 'stuck')) Caps.failed(way, unclear);
+    if (!ours && (engineUp(way) || cause === 'stuck')) Caps.failed(way, unclear);
     setOff(way);
-    if (cause === 'content' && stream.grid) mvKindOff(mvKindFor(stream.grid.engine, stream));
+    if (ours && stream.grid) mvKindOff(mvKindFor(stream.grid.engine, stream));
     // A protected SDR way: the server may decline the cenc offer and return cbcs, so the route asked for is off too
     // (that same dead end isn't asked for again). Unprotected and 4K HDR failures say nothing about it.
     var failed = Ways.get(way), route = Ways.get(stream.capsRoute);
@@ -2994,7 +2994,9 @@
       }
     }
     // A crash while the 5.1 plays counts against the 5.1 first (as a failed start does): the next start leaves it out.
-    if (s.capsOk && !s.capsFailed && !s.capsEnded && Player.engineName() === 'avplay' && !Player.isPaused()) {
+    // Protected video only: native crashes were seen with Widevine (issue #1); on clear video a power cut or the TV's
+    // own kill counted as a crash too (an S95D's clear AVPlay, 2026-11-29).
+    if (s.capsOk && !s.capsFailed && !s.capsEnded && Player.engineName() === 'avplay' && !Player.isPaused() && (s.licenseUrl || s.hdrEncrypted)) {
       Caps.crashStart(s.surround && Player.audioChannels() > 2 ? SURROUND : s.capsPath);
     }
     else Caps.crashEnd();
@@ -3038,7 +3040,7 @@
    * heights (once known) and the TV decodes the picture (F1 codes 270p-720p HEVC inside the same 960x544 cells, so
    * smaller feeds don't make it lighter). 'h264': the offer has no HEVC at all (2018-2024 replays): the big feed plays
    * on AVPlay and up to three small ones are decoded in software (MvSoftware, js/mvsoft.js: our own decoder, one core
-   * per feed; Samsung's for one small feed).
+   * per feed).
    */
   function mvEngine(layout) { return mvEngineFor(layout, mvSource, Player.stream()); }
 
@@ -3049,7 +3051,12 @@
     if (mvTmFits(layout)) return 'tm';
     // Each kind only with a way left to play it (mvWays).
     var missing = src && src.heights && l.feeds.some(function (h) { return src.heights.indexOf(h) < 0; });
-    if (!missing) return mvWays(mvKindFor('hevc', s)).length && Player.hevcDecodes(sh.width, sh.height, src ? src.hdr : hdrWanted()) ? 'hevc' : null;
+    // No inset in a tiled picture: F1's tiles aren't motion-constrained, so the big feed smears around it (#6, a photo
+    // from a Q95T; offline 9-16 dB). The H.264 multiview draws its inset over the big feed instead: it keeps them.
+    if (!missing) {
+      if (mvHasInset(L.onScreen(layout, 1920, 1080, 'center'))) return null;
+      return mvWays(mvKindFor('hevc', s)).length && Player.hevcDecodes(sh.width, sh.height, src ? src.hdr : hdrWanted()) ? 'hevc' : null;
+    }
     return src.heights.length === 0 && mvSoftLayout(l) && !feedsCtx.live && s && mvKind(s) === 'sdr' && mvWays('h264').length &&
       typeof MvSoftware !== 'undefined' && MvSoftware.supported() ? 'h264' : null;
   }
@@ -3556,11 +3563,13 @@
     var reuse = opts.reuse || null;
     if (reuse) { opts = Object.assign({}, opts); delete opts.reuse; }
     var ctx = feedsCtx, exits = playerExits, seq = navSeq;
+    // A load that outlived its 30 s (playFeed then lets the queued feed play) must neither play nor recover: its late
+    // failure once loaded the old feed again over the one the viewer asked for (Codex, 2026-12-02).
+    var mine = ++feedLoads;
+    function stale() { return mine !== feedLoads; }
     if (!opts.recover) feedsCtx.recoveries = 0;   // the viewer's own request: retries count from here
     var f = feedsCtx.feeds[i], mv = feedsCtx.multiview;
     mvSoftStop();   // an H.264 multiview's small feeds belong to what played
-    // Neither engine can play until the app restarts (Player.engineLost): nothing to load, the viewer is told.
-    if (!engineLeft()) { toast(RESTART_STUCK, 20000); return Promise.resolve(); }
     var playing = screen === 'player' && Player.engineName();
     var from = opts.switching && playing ? { wall: Player.wallClock(Player.position()), at: Date.now(),
       pos: Player.position(), paused: Player.isPaused(), index: feedsCtx.index, stream: Player.stream(), keyAt: lastKeyAt } : null;
@@ -3674,7 +3683,7 @@
         })
         .then(function () {
           // Superseded by a newer request, or the viewer left the player while it loaded.
-          if (feedsCtx !== ctx || exits !== playerExits || feedsCtx.index !== i || queuedFeed || screen !== 'player') return;
+          if (feedsCtx !== ctx || exits !== playerExits || feedsCtx.index !== i || queuedFeed || screen !== 'player' || stale()) return;
           // The way it plays (js/ways.js): what Player.choose runs and Caps learns, once the combined master is known.
           stream.capsPath = wayFor(stream, route, opts.played);
           // No way left for this video (each failed already), or its engine can't play until the app restarts: no
@@ -3727,6 +3736,7 @@
           });
         })
         .then(function () {
+          if (stale()) return;
           $('spinner').classList.add('hidden');
           towerHold = false;
           if (Player.stream() === stream) {
@@ -3745,7 +3755,7 @@
           towerHold = false;
           // Stopped by the viewer while it loaded (Shaka rejects the interrupted load): no error, and no
           // reason to give up on HDR for this video.
-          if (feedsCtx !== ctx || exits !== playerExits || (e && e.message === 'cancelled')) return;
+          if (feedsCtx !== ctx || exits !== playerExits || (e && e.message === 'cancelled') || stale()) return;
           diag('play.failed', { error: e, stream: diagStream(stream), switching: !!from, retry: !!opts.retry,
             afterMs: Date.now() - askedAt }, 'error');
           // That trial failed (an engine row only if an engine was asked to load); whether the attempt does follows below.
@@ -3858,7 +3868,7 @@
    * seeking; TV, 2026-11-19). AVPlay reports no position until it plays, so there the position is enough.
    */
   function watchStart(stream, opts, wait) {
-    var from = Player.position(), frames = Player.decodedFrames(), ctx = feedsCtx, armed = Date.now();
+    var from = Player.position(), frames = Player.decodedFrames(), ctx = feedsCtx, armed = Date.now(), errors = Failure.uncaught();
     var budget = stream.hdr ? WAIT.startHdr : WAIT.start;
     setTimeout(function () {
       // A newer load or another video has taken over; it has its own watch.
@@ -3878,8 +3888,10 @@
       // On Shaka, nothing buffered means no data arrived (the network or the CDN): that says nothing about the way.
       // Data without a picture does (the first-HDR freeze, a decoder that refuses). AVPlay doesn't tell: it counts.
       var noData = Player.engineName() === 'shaka' && Player.bufferedEnd() - Player.position() < 1;
+      // An exception of the app's own meanwhile: the start may have failed on our code, not on the way.
+      var bug = Failure.uncaught() > errors;
       recover({ phase: 'start', stream: stream, opts: opts, index: feedsCtx.index, multiview: feedsCtx.multiview,
-        cause: noData || stream.unclearCause || Failure.cause(null, null, '') === 'transient' ? 'transient' : 'way' });
+        cause: noData || stream.unclearCause || Failure.cause(null, null, '') === 'transient' ? 'transient' : bug ? 'bug' : 'way' });
     }, wait || budget);
   }
 
@@ -3948,8 +3960,6 @@
     if (next === 'alone' && feedsCtx.recoveries > RECOVERIES + 1) next = 'stop';
     if (next === 'stop' && from && from.index != null && from.index !== i && from.stream && !from.stream.failed &&
         feedsCtx.recoveries <= RECOVERIES) next = 'back';
-    // Nothing can open another player until the app restarts (AVPlay stuck, Shaka lost after the H.264 multiview).
-    if (!engineLeft() && next !== 'stay') next = 'stop';
     diag('play.fallback', { phase: c.phase, cause: cause, blamed: blamed || null, to: next, why: what.slice(0, 120) });
     final(next === 'stop' || next === 'stay' || next === 'back');
     var verb = c.phase === 'play' ? ' stopped' : ' didn\'t start';
@@ -3959,7 +3969,7 @@
     var noticed = c.phase !== 'load' || cause === 'stuck';
     if (next === 'stop' || next === 'stay') {
       if (mvOn) feedsCtx.multiview = null;
-      if ((stuckNow && !mvOn) || !engineLeft()) return toast(RESTART_STUCK, 20000);
+      if (stuckNow && !mvOn) return toast(RESTART_STUCK, 20000);
       if (mvOn) return toast('Multiview didn\'t work' + (told || '.'), 8000);
       return toast(c.phase === 'start' ? 'The video didn\'t start.' : 'Could not play' + (told || '.'), 8000);
     }
@@ -5005,11 +5015,9 @@
     if (!focus) focus = 'layout:' + draft.layout;
     var names = ['off'].concat(mvLayouts().order.filter(mvFits));
 
-    // H.264 streams (no HEVC to tile): the small feeds come from Samsung's software decoder (js/mvsoft.js).
+    // H.264 streams (no HEVC to tile): the small feeds come from our own software decoder (js/mvsoft.js).
     if (names.some(function (n) { return n !== 'off' && mvEngine(n) === 'h264'; })) {
-      // Its software decoding leaves the browser's player unusable until the app restarts (Player.engineLost).
-      box.appendChild(el('div', 'panel-note', 'Multiview for H.264 streams is experimental. HEVC was not introduced in F1TV until 2025. ' +
-        'Once used, some videos play in HD instead of 4K HDR, and feed switches are slower, until the app is restarted.'));
+      box.appendChild(el('div', 'panel-note', 'Multiview for H.264 streams is experimental. HEVC was not introduced in F1TV until 2025.'));
     }
     box.appendChild(el('div', 'panel-head', 'Layout'));
     var strip = el('div', 'mv-thumbs'), row = null;

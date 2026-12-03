@@ -73,6 +73,25 @@ var F1Api = (function () {
     return e;
   }
 
+  /*
+   * F1's answers within REQUEST_MS, the body included: a request that never finishes once held the app's start, or a
+   * video's start before its own watch began (Codex review 2026-12-02). Chromium 47 has no AbortController: the timer
+   * wins, a late answer is ignored. A timeout is the network's (Failure: transient).
+   */
+  var REQUEST_MS = 20000;
+  function inTime(promise, what) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        var e = new Error(what + ': no answer in ' + REQUEST_MS / 1000 + ' s');
+        e.failure = 'transient';
+        e.diag = { code: 'NETWORK_ERROR', platform: null };
+        e.timedOut = true;
+        reject(e);
+      }, REQUEST_MS);
+      promise.then(function (v) { clearTimeout(timer); resolve(v); }, function (e) { clearTimeout(timer); reject(e); });
+    });
+  }
+
   function http(url, opts) {
     opts = opts || {};
     if (isPlay(url) && monotonic() < playBlockedUntil) {
@@ -84,7 +103,7 @@ var F1Api = (function () {
       waiting.forViewer = true;   // the TV shows this message (app.js recover); others only go to the diagnostics
       return Promise.reject(waiting);
     }
-    return fetch(url, {
+    return inTime(fetch(url, {
       method: opts.method || 'GET',
       headers: opts.headers || {},
       body: opts.body
@@ -116,6 +135,9 @@ var F1Api = (function () {
         }
         return data;
       });
+    }), 'F1 TV').catch(function (e) {
+      if (e && e.timedOut) { diag('api.timeout', { url: url }); failed(opts.op, null, 0); }
+      throw e;
     });
   }
 
@@ -745,10 +767,10 @@ var F1Api = (function () {
    */
   /** A manifest's text; an error page (a CDN 503, say) is a failure, not a manifest. */
   function manifest(url, re) {
-    return fetch(url).then(function (r) {
+    return inTime(fetch(url).then(function (r) {
       if (!r.ok) { failed('manifest', r.status, 0); throw new Error('HTTP ' + r.status); }
       return r.text();
-    }, function (e) { failed('manifest', null, 0); throw e; }).then(function (text) {
+    }, function (e) { failed('manifest', null, 0); throw e; }), 'Manifest').then(function (text) {
       if (!re.test(text)) throw new Error('Not a manifest');
       return text;
     });

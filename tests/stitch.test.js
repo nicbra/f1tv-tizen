@@ -286,6 +286,24 @@ test('the helper builds a grid from the feeds, serves its init and segments, and
   assert.equal((await call(s, 'GET', '/stitch/g1/init.mp4')).body.equals(init.body), true, 'the player keeps the init it has');
 });
 
+test('clear HEVC grids are built two segments ahead of the player, like player_tm grids (#6: a Tizen 5.5 TV fell behind)', async () => {
+  const routes = {};
+  [0, 1, 2, 3].forEach((i) => { const c = clip('hevc' + i); routes[CDN + 'f' + i + '/init.mp4'] = c.init; for (let n = 7; n < 17; n++) routes[CDN + 'f' + i + '/seg_' + n + '.mp4'] = c.seg; });
+  const { s, requested } = helper(routes);
+  const feeds = [0, 1, 2, 3].map((i) => ({ init: CDN + 'f' + i + '/init.mp4', media: CDN + 'f' + i + '/seg_$Number$.mp4', startNumber: 7, count: 10 }));
+  assert.equal((await call(s, 'POST', '/stitch/g9', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds }))).status, 201);
+  assert.equal((await call(s, 'GET', '/stitch/g9/5.m4s')).status, 200);
+  await new Promise((r) => setTimeout(r, 200));
+  const segs = [...new Set(requested.map((r) => +(/seg_(\d+)\.mp4$/.exec(r.href) || [])[1]).filter((n) => n >= 7))].sort((a, b) => a - b);
+  assert.ok([12, 13, 14].every((n) => segs.includes(n)), 'the asked segment and the two after it: ' + segs);
+  assert.ok(!segs.includes(15), 'not further ahead: ' + segs);
+  // Asked for one built ahead (from the cache): the builds go on (they stopped there: every third was built on demand).
+  assert.equal((await call(s, 'GET', '/stitch/g9/6.m4s')).status, 200);
+  await new Promise((r) => setTimeout(r, 200));
+  const after = [...new Set(requested.map((r) => +(/seg_(\d+)\.mp4$/.exec(r.href) || [])[1]).filter((n) => n >= 7))];
+  assert.ok(after.includes(15), 'the next one built: ' + after.sort((a, b) => a - b));
+});
+
 test('the helper refuses grids it cannot build, and rearranging one it does not have', async () => {
   const { s } = helper(cdnRoutes());
   const refused = await call(s, 'POST', '/stitch/g2', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds: feedsOf([0, 1]) }));
