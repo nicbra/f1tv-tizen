@@ -4650,44 +4650,51 @@ test('BACK to a weekend list shows the badges as they are now', async () => {
 });
 
 test('a broadcast opened before F1 has it on air waits on its artwork and opens by itself once it is on air', async () => {
-  const start = NOW / 1000 + 30 * 60;
-  const later = event(106, 'Practice 2', 'FOM_SESSION_11401', start);
-  later.metadata.contentSubtype = 'LIVE_EVENT';
-  later.metadata.uiSeries = 'F2';
-  Object.assign(later.metadata.emfAttributes, { sessionEndDate: String((start + 3600) * 1000), Meeting_Number: '19',
-    Circuit_Official_Name: 'Circuit of the Americas' });
-  const app = await boot({ pages: { '/PAGE/1297': [{ layout: 'interactive_schedule', retrieveItems: { resultObj: { containers: [{ eventName: 'ALL', events: [later] }] } } }] } });
-  let asked = 0;
-  // F1's answer until the broadcast is on air (ACN_3001, HTTP 404).
-  app.net.video = () => {
-    asked++;
-    return Promise.reject(Object.assign(new Error('Content is of type Pre-Live / Unavailable'),
-      { status: 404, forViewer: true, data: { resultCode: 'KO', errorDescription: 'ACN_3001', message: 'Content is of type Pre-Live / Unavailable' } }));
-  };
-  const waiting = () => app.$('screen-feeds').classList.contains('waiting');
-  await app.press('UP');
-  await app.pick(/^Schedule$/, ['RIGHT']);
-  await app.pick(/^Round 19United States/, ['UP']);
-  await app.advance(100);
-  // The weekend's card shows the highlighted broadcast: its series, name and when.
-  const card = app.$('list-side');
-  assert.equal(card.querySelector('.series-logo').src, 'img/series/f2.svg', 'the series\' logo');
-  assert.match(card.textContent, /Round 19.*Practice 2.*Circuit of the Americas.*Wed 28 Oct, 21:30–22:30 · 1 h.*In 30 min/);
-  await app.pick(/Practice 2/, ['DOWN', 'UP']);
-  await app.advance(100);
-  assert.equal(app.screen(), 'feeds');
-  assert.ok(waiting(), 'the waiting card shows');
-  assert.equal(app.$('wait-title').textContent, 'Practice 2');
-  assert.match(app.$('wait-clock').textContent, /^(30:00|29:5\d)$/);
-  assert.doesNotMatch(app.$('feeds-sub').textContent, /Pre-Live|Could not/, 'no technical text');
-  await app.advance(15 * 60000);
-  assert.ok(asked > 1, 'F1 was asked again');
-  assert.ok(waiting(), 'still waiting while F1 says it is not on air');
-  // On air 14 min early (as the F2 Feature Race in Qatar 2026): it opens without waiting for the clock.
-  app.net.video = (id) => Promise.resolve({ metadata: JSON.parse(JSON.stringify(VIDEOS[id])) });
-  await app.advance(16000);
-  assert.ok(!waiting(), 'the broadcast opened');
-  assert.ok(['feeds', 'player'].includes(app.screen()), app.screen());
+  // The card shows the viewer's local time: here a viewer in Oslo (CI runs in UTC).
+  const tz = process.env.TZ;
+  process.env.TZ = 'Europe/Oslo';
+  try {
+    const start = NOW / 1000 + 30 * 60;
+    const later = event(106, 'Practice 2', 'FOM_SESSION_11401', start);
+    later.metadata.contentSubtype = 'LIVE_EVENT';
+    later.metadata.uiSeries = 'F2';
+    Object.assign(later.metadata.emfAttributes, { sessionEndDate: String((start + 3600) * 1000), Meeting_Number: '19',
+      Circuit_Official_Name: 'Circuit of the Americas' });
+    const app = await boot({ pages: { '/PAGE/1297': [{ layout: 'interactive_schedule', retrieveItems: { resultObj: { containers: [{ eventName: 'ALL', events: [later] }] } } }] } });
+    let asked = 0;
+    // F1's answer until the broadcast is on air (ACN_3001, HTTP 404).
+    app.net.video = () => {
+      asked++;
+      return Promise.reject(Object.assign(new Error('Content is of type Pre-Live / Unavailable'),
+        { status: 404, forViewer: true, data: { resultCode: 'KO', errorDescription: 'ACN_3001', message: 'Content is of type Pre-Live / Unavailable' } }));
+    };
+    const waiting = () => app.$('screen-feeds').classList.contains('waiting');
+    await app.press('UP');
+    await app.pick(/^Schedule$/, ['RIGHT']);
+    await app.pick(/^Round 19United States/, ['UP']);
+    await app.advance(100);
+    // The weekend's card shows the highlighted broadcast: its series, name and when.
+    const card = app.$('list-side');
+    assert.equal(card.querySelector('.series-logo').src, 'img/series/f2.svg', 'the series\' logo');
+    assert.match(card.textContent, /Round 19.*Practice 2.*Circuit of the Americas.*Wed 28 Oct, 21:30–22:30 · 1 h.*In 30 min/);
+    await app.pick(/Practice 2/, ['DOWN', 'UP']);
+    await app.advance(100);
+    assert.equal(app.screen(), 'feeds');
+    assert.ok(waiting(), 'the waiting card shows');
+    assert.equal(app.$('wait-title').textContent, 'Practice 2');
+    assert.match(app.$('wait-clock').textContent, /^(30:00|29:5\d)$/);
+    assert.doesNotMatch(app.$('feeds-sub').textContent, /Pre-Live|Could not/, 'no technical text');
+    await app.advance(15 * 60000);
+    assert.ok(asked > 1, 'F1 was asked again');
+    assert.ok(waiting(), 'still waiting while F1 says it is not on air');
+    // On air 14 min early (as the F2 Feature Race in Qatar 2026): it opens without waiting for the clock.
+    app.net.video = (id) => Promise.resolve({ metadata: JSON.parse(JSON.stringify(VIDEOS[id])) });
+    await app.advance(16000);
+    assert.ok(!waiting(), 'the broadcast opened');
+    assert.ok(['feeds', 'player'].includes(app.screen()), app.screen());
+  } finally {
+    if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+  }
 });
 
 test('a downloaded update waits while the viewer waits for a broadcast to go on air', async () => {
