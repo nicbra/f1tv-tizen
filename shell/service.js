@@ -27,6 +27,20 @@ function guardProcess() {
   process.on('uncaughtException', function (e) { noteError('uncaught', e); });
   process.on('unhandledRejection', function (e) { noteError('rejection', e); });
 }
+/*
+ * Ends this helper process, as Samsung's guide ends a Node service (onExit follows), and says whether it asked. Only
+ * when the TV says this process is our helper: a wrt:service copy may run in a host shared with other apps' services
+ * (unmeasured), which must go on. app/service/service.js has the same for when the app asks (old shells lack this).
+ */
+function quit() {
+  try {
+    var app = tizen.application.getCurrentApplication();
+    if (!app || !app.appInfo || app.appInfo.id !== config.packageId + '.Helper') return false;
+    app.exit();
+    return true;
+  } catch (e) { noteError('exit', e); return false; }
+}
+function appId() { try { return tizen.application.getCurrentApplication().appInfo.id; } catch (e) { return null; } }
 function folders() {
   var out = apiFolders.slice();
   try {
@@ -151,7 +165,8 @@ function handle(req, res) {
   (parts[1] || '').split('&').forEach(function (s) { var p = s.split('='); try { query[decodeURIComponent(p[0])] = decodeURIComponent(p[1] || ''); } catch (e) { /* bad query */ } });
   if (req.method === 'OPTIONS') return answer(res, 204, '');
   try {
-    if (route === '/ping') return answer(res, 200, { ok: !!delegate, version: active, shellLevel: config.SHELL_LEVEL, error: initError });
+    // package: the install this process started from (read at its start): a reinstall leaves a running helper as it was.
+    if (route === '/ping') return answer(res, 200, { ok: !!delegate, version: active, shellLevel: config.SHELL_LEVEL, error: initError, package: builtin.manifest.version });
     // The updater could not be set up (initError): the page starts its built-in copy, which needs none of this.
     if (!updater && route.indexOf('/launcher/') === 0) return answer(res, 503, { error: 'Launcher unavailable: ' + initError });
     if (route === '/launcher/info') {
@@ -160,7 +175,7 @@ function handle(req, res) {
         if (pageSeen && query.retry === '1') failed = {};
         pageSeen = true;
       }
-      var info = updater.info(); info.failedThisStart = Object.keys(failed); info.errors = errors;
+      var info = updater.info(); info.failedThisStart = Object.keys(failed); info.errors = errors; info.appId = appId();
       answer(res, 200, info);
       // Each app start: the shell's own update check, in the background (it never delays the start). A new page
       // plays nothing yet, whatever the previous one said before it vanished.
@@ -290,7 +305,13 @@ function start(done) {
       noteError('listen', e);
       if (server !== current || listening) return;
       if (e && e.code === 'EADDRINUSE' && ++attempts <= 30) setTimeout(function () { if (server === current && !listening) current.listen(18765, '127.0.0.1'); }, 2000);
-      else retrying = false;
+      else {
+        retrying = false;
+        // Another helper has had the port for a minute: this copy (a second start, a wrt:service copy) would only take
+        // it over later, with whatever code it started with (QE55Q77A: a 3 Dec copy for two days). The app starts a
+        // helper again when it needs one. Where it can't end itself, a later start or request listens again.
+        if (e && e.code === 'EADDRINUSE') quit();
+      }
     });
     listenAgain();
     listenLan();

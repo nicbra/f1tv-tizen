@@ -22,18 +22,58 @@ var StreamProxy = (function () {
     });
   }
 
-  /** Whether the helper answers, with this bundle's service code; the whole exchange within `ms`. */
-  function ping(ms) {
+  /*
+   * A helper running from another install of the app (its shell's `package`; one without it predates this check): a
+   * wrt:service copy outlives reinstalls, and ran 3 Dec code for two days on the QE55Q77A (2026-12-05). Asked once a run,
+   * at the app's first ensure(), to end; the start that follows brings this install's. Only where the page's shell
+   * knows its install (Launcher.package), so TVs with older installs ask nothing; only from the first ping of the run
+   * (never once the app may be using the helper: the helper also refuses while it serves video). Resolves whether it
+   * ended, within 8 s of its own.
+   */
+  var retireAsked = false, RETIRED = {};
+  function retire(info) {
+    if (typeof Launcher === 'undefined' || typeof Launcher.package !== 'string' || info.package === Launcher.package) return Promise.resolve(false);
+    return within(fetch(BASE + '/helper/exit', { method: 'POST' }).then(function (r) { return r.ok ? r.json() : null; }), 3000)
+      .then(function (said) {
+        if (!said || !said.exiting) return false;
+        // Gone once its port no longer answers (a few seconds at most), whatever it said.
+        var until = Date.now() + 5000;
+        return (function gone() {
+          return fetch(BASE + '/ping', { cache: 'no-store' }).then(function () {
+            if (Date.now() > until) return false;
+            return new Promise(function (resolve) { setTimeout(resolve, 250); }).then(gone);
+          }, function () { return true; });
+        })();
+      })
+      .then(function (ended) {
+        try { if (typeof Diag !== 'undefined' && Diag.note) Diag.note('helper.retired', { from: String(info.package || 'older'), to: Launcher.package, ended: ended }, 'info'); } catch (e) { /* no log */ }
+        return ended;
+      }, function () { return false; });
+  }
+
+  /**
+   * Whether the helper answers, with this bundle's service code; each exchange within `ms`. mayRetire: the first ping
+   * of the app's first ensure(), which then resolves RETIRED when it ended a helper from another install (see retire).
+   */
+  function ping(ms, mayRetire) {
+    ms = ms || PING_MS;
     return within(fetch(BASE + '/ping', { cache: 'no-store' }).then(function (r) {
       if (!r.ok) return false;
       if (typeof Launcher === 'undefined') return true;
-      return r.json().then(function (info) {
-        if (info.version === Launcher.version && info.ok) return true;
-        // The fixed listener reloads the service delegate in place, preserving recovery routes.
-        return fetch(BASE + '/launcher/restart?version=' + encodeURIComponent(Launcher.version), { method: 'POST' })
-          .then(function (r) { if (!r.ok) return false; return r.json().then(function (info) { return info.version === Launcher.version; }); });
+      return r.json();
+    }), ms).catch(function () { return false; }).then(function (info) {
+      if (!info || info === true) return info;
+      // A late answer of a ping that timed out never gets here (within ignores it): nothing ends a helper in use.
+      return (mayRetire ? retire(info) : Promise.resolve(false)).then(function (ended) {
+        return ended ? RETIRED : within(Promise.resolve(current(info)), ms).catch(function () { return false; });
       });
-    }), ms || PING_MS).catch(function () { return false; });
+    });
+  }
+  function current(info) {
+    if (info.version === Launcher.version && info.ok) return true;
+    // The fixed listener reloads the service delegate in place, preserving recovery routes.
+    return fetch(BASE + '/launcher/restart?version=' + encodeURIComponent(Launcher.version), { method: 'POST' })
+      .then(function (r) { if (!r.ok) return false; return r.json().then(function (info) { return info.version === Launcher.version; }); });
   }
 
   function helperId() {
@@ -206,7 +246,11 @@ var StreamProxy = (function () {
     // Whether the helper answered anywhere since this ask began (this wait, a later ask or a background check).
     function answeredSince() { return ups !== upsAt; }
     function left() { return ENSURE_MS - (Date.now() - since); }
-    var p = asking = ping().then(function (up) {
+    // The first ask of a run may also retire a helper from another install (see retire): this wait then starts over.
+    var first = !retireAsked;
+    retireAsked = true;
+    var p = asking = ping(PING_MS, first).then(function (up) {
+      if (up === RETIRED) { since = Date.now(); up = false; }
       if (up) return true;
       // A launch that never calls back, or one refused, is not an answer either way: the pings decide.
       return within(launch(seen), LAUNCH_MS, function (resolve) { if (seen.launch === 'not_tried') seen.launch = 'no_answer'; resolve(); }).then(function () {
@@ -340,7 +384,14 @@ var StreamProxy = (function () {
     return HdrStream.regrid(streams, layout, { id: stream.grid.id, at: at, prepareOnly: prepareOnly });
   }
 
-  return { ensure: ensure, isDown: function () { return down; }, diagnosis: function () { return diagnosis; }, manifest: manifest, hdrManifest: hdrManifest, hdrLive: hdrLive, gridManifest: gridManifest, gridLive: gridLive, regrid: regrid };
+  /** How the helper keeps up with grid `id` (service.js gridStats), or null: for the diagnostics only. */
+  function gridStats(id) {
+    var ask = fetch(BASE + '/stitch/' + encodeURIComponent(id) + '/stats', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; });
+    return within(ask, 2000).catch(function () { return null; });
+  }
+
+  return { ensure: ensure, isDown: function () { return down; }, diagnosis: function () { return diagnosis; }, manifest: manifest, hdrManifest: hdrManifest, hdrLive: hdrLive, gridManifest: gridManifest, gridLive: gridLive, regrid: regrid, gridStats: gridStats };
 })();
 
 // The helper's recent requests (CDN host, status, ms; no paths or tokens), added to warnings and errors.

@@ -5,10 +5,11 @@ const { test } = require('node:test');
 const url = require('node:url');
 const vm = require('node:vm');
 
-/** Loads service.js with fake http/https modules that answer from `routes` (url -> response). */
+/** Loads service.js with fake http/https modules that answer from `routes` (url -> response); opts.globals: timers etc. */
 function service(routes, opts = {}) {
   const requested = [];
   const lib = {
+    Agent: function Agent() {},   // as Node's: the helper keeps its connections in one
     get(opts, cb) {
       requested.push(opts.href);
       const r = (routes || {})[opts.href] || { status: 404, body: 'missing' };
@@ -28,7 +29,7 @@ function service(routes, opts = {}) {
   const module = { exports: {} };
   const context = vm.createContext({
     require: (name) => ({ http: lib, https: lib, url })[name],
-    module, Buffer, Uint8Array, console, Date
+    module, Buffer, Uint8Array, console, Date, setInterval, clearInterval, ...(opts.globals || {})
   });
   vm.runInContext(readFileSync('app/service/service.js', 'utf8'), context);
   return { s: context, requested, module };
@@ -37,8 +38,8 @@ function service(routes, opts = {}) {
 /** Calls the request handler and resolves with { status, headers, body }. */
 function get(s, path) {
   return new Promise((resolve) => {
-    const res = { writeHead(status, headers) { this.status = status; this.headers = headers; },
-      end(body) { resolve({ status: this.status, headers: this.headers, body }); } };
+    const res = Object.assign(new EventEmitter(), { writeHead(status, headers) { this.status = status; this.headers = headers; },
+      end(body) { resolve({ status: this.status, headers: this.headers, body }); } });
     s.handle({ url: path }, res);
   });
 }
@@ -507,6 +508,47 @@ test('fetchBuffer always answers once: timeouts, cut-off responses and unusable 
   assert.equal(r.length, 1); assert.ok(r[0][0] instanceof Error || r[0][1] >= 300);
 });
 
+test('requests to one CDN host share one connection, also on the TVs\' Node, which opens one per request by default', async () => {
+  const realHttp = require('node:http');
+  let connections = 0;
+  const server = realHttp.createServer((req, res) => res.end('segment'));
+  server.on('connection', () => { connections++; });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  // Node before 19 (every TV but Tizen 10's): a request without an agent of its own gets a new connection.
+  const oldDefault = new realHttp.Agent({ keepAlive: false });
+  const tvHttp = { Agent: realHttp.Agent,
+    get: (opts, cb) => realHttp.get(Object.assign({}, opts, { agent: opts.agent === undefined ? oldDefault : opts.agent }), cb) };
+  const { s } = service(null, { http: tvHttp });
+  const at = 'http://127.0.0.1:' + server.address().port + '/seg';
+  try {
+    for (let i = 0; i < 3; i++) {
+      const body = await new Promise((resolve, reject) => s.fetchBuffer(at, 0, (err, status, b) => (err ? reject(err) : resolve(String(b)))));
+      assert.equal(body, 'segment');
+    }
+    assert.equal(connections, 1, 'three segments, one connection');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a kept connection the CDN closed while it waited costs the request nothing: it goes again on a new one', async () => {
+  let gets = 0;
+  const http = { get(opts, cb) {
+    gets++;
+    const req = new EventEmitter();
+    req.setTimeout = () => {}; req.abort = () => {};
+    if (gets === 1) setImmediate(() => req.emit('error', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })));
+    else setImmediate(() => { const res = new EventEmitter(); res.statusCode = 200; res.headers = {}; cb(res); res.emit('data', Buffer.from('seg')); res.emit('end'); });
+    return req;
+  } };
+  const { s } = service(null, { http });
+  const got = await new Promise((resolve) => s.fetchBuffer('https://cdn.formula1.com/a', 0, (err, status, body) => resolve({ err, status, body })));
+  assert.equal(got.err, null);
+  assert.equal(String(got.body), 'seg');
+  assert.equal(gets, 2);
+});
+
 test('timeShift: a last open run (r="-1") stops at the end of a Period with a duration', () => {
   const { s } = service();
   const mpd = LIVE_MPD.replace('<Period id="1" start="PT0S">', '<Period id="1" start="PT0S" duration="PT60S">')
@@ -534,7 +576,7 @@ test('POST /updates/check is only for the app\'s own pages, like the shell\'s la
     const req = new EventEmitter();
     req.url = '/updates/check'; req.method = 'POST';
     if (origin !== undefined) req.headers = { origin };
-    const res = { writeHead(status) { this.status = status; }, end(body) { resolve({ status: this.status, body: String(body) }); } };
+    const res = Object.assign(new EventEmitter(), { writeHead(status) { this.status = status; }, end(body) { resolve({ status: this.status, body: String(body) }); } });
     s.handle(req, res);
   });
   assert.deepEqual(await call('https://evil.test'), { status: 403, body: 'local page required' },
@@ -549,9 +591,122 @@ test('POST /updates/channel (test versions) is only for the app\'s own pages and
     const req = new EventEmitter();
     req.url = url; req.method = 'POST';
     if (origin !== undefined) req.headers = { origin };
-    const res = { writeHead(status) { this.status = status; }, end(body) { resolve({ status: this.status, body: String(body) }); } };
+    const res = Object.assign(new EventEmitter(), { writeHead(status) { this.status = status; }, end(body) { resolve({ status: this.status, body: String(body) }); } });
     s.handle(req, res);
   });
   assert.deepEqual(await call('/updates/channel?name=prerelease', 'https://evil.test'), { status: 403, body: 'local page required' });
   assert.equal((await call('/updates/channel?name=prerelease', 'null')).status, 404, 'no launcher in this harness');
+});
+
+test('a replaced helper leaves no connection open behind it', async () => {
+  const realHttp = require('node:http');
+  const sockets = [];
+  const server = realHttp.createServer((req, res) => res.end('segment'));
+  server.on('connection', (c) => sockets.push(c));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { s, module } = service(null, { http: { Agent: realHttp.Agent, get: realHttp.get } });
+  try {
+    await new Promise((resolve, reject) => s.fetchBuffer('http://127.0.0.1:' + server.address().port + '/seg', 0, (err) => (err ? reject(err) : resolve())));
+    assert.equal(sockets.length, 1);
+    const closed = new Promise((resolve) => sockets[0].on('close', resolve));
+    module.exports.onExit();
+    await Promise.race([closed, new Promise((resolve, reject) => setTimeout(() => reject(new Error('still open after the helper was replaced')), 2000))]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a batch that already failed on one feed starts none of the other feeds\' retries', async () => {
+  const busy = 'https://ott-video-cf.formula1.com/v2/x/f0/seg_9.mp4', gone = 'https://ott-video-cf.formula1.com/v2/x/f1/seg_9.mp4';
+  const { s, requested } = service({ [busy]: { status: 500, body: 'busy' }, [gone]: { status: 404, body: 'missing' } }, { globals: { setTimeout } });
+  const err = await new Promise((resolve) => s.fetchAll([busy, gone], (e) => resolve(e)));
+  assert.match(String(err), /HTTP 404/);
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal(requested.filter((u) => u === busy).length, 1, 'the CDN was asked again for a segment nobody can use');
+});
+
+test('a media segment that redirects to the home network is refused, like a manifest', async () => {
+  const base = 'https://ott-video-cf.formula1.com/v2/x/';
+  const local = 'http://192.168.1.1/admin';
+  const routes = { [base + 'f0/seg_9.mp4']: { status: 302, headers: { location: local } }, [base + 'audio_9.mp4']: { status: 302, headers: { location: local } } };
+  const { s, requested } = service(routes, { globals: { setTimeout } });
+  const err = await new Promise((resolve) => s.fetchAll([base + 'f0/seg_9.mp4'], (e) => resolve(e)));
+  assert.ok(err, 'a grid segment from the home network');
+  const audio = await get(s, '/s/' + Buffer.from(base).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') + '/audio_9.mp4');
+  assert.notEqual(audio.status, 200, 'an audio segment from the home network');
+  assert.ok(!requested.includes(local), 'the helper fetched from the home network');
+});
+
+test('a helper being replaced opens no new connection for the requests it had under way', async () => {
+  const realHttp = require('node:http');
+  let connections = 0;
+  const server = realHttp.createServer(() => { /* never answers: the request is under way when the helper goes */ });
+  server.on('connection', () => { connections++; });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { s, module } = service(null, { http: { Agent: realHttp.Agent, get: realHttp.get } });
+  try {
+    const failed = new Promise((resolve) => s.fetchBuffer('http://127.0.0.1:' + server.address().port + '/seg', 0, (err) => resolve(err)));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(connections, 1);
+    module.exports.onExit();
+    assert.ok(await failed, 'the request under way fails');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(connections, 1, 'the replaced helper connected again');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('the app can ask the helper to end: only its own pages, and only when the TV says this process is our helper', async () => {
+  const post = (s, path, origin) => new Promise((resolve) => {
+    const res = Object.assign(new EventEmitter(), { writeHead(status) { this.status = status; }, end(body) { resolve({ status: this.status, body: String(body) }); } });
+    s.handle({ url: path, method: 'POST', headers: origin ? { origin } : {} }, res);
+  });
+  const helper = (id) => {
+    const ended = { n: 0 };
+    const tizen = { application: { getCurrentApplication: () => ({ appInfo: { id }, exit() { ended.n++; } }) } };
+    return { ended, s: service(null, { globals: { setTimeout, tizen } }).s };
+  };
+  const ours = helper('F1TVtizen1.Helper');
+  assert.equal((await post(ours.s, '/helper/exit', 'https://example.com')).status, 403, 'a web page elsewhere');
+  const asked = await post(ours.s, '/helper/exit', 'file://');
+  assert.deepEqual([asked.status, JSON.parse(asked.body).exiting], [200, true]);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(ours.ended.n, 1);
+  // A process the TV says is another (a shared host of wrt:service copies): it says so, and goes on.
+  const host = helper('com.samsung.tv.lightweight-node-service');
+  assert.equal(JSON.parse((await post(host.s, '/helper/exit')).body).exiting, false);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(host.ended.n, 0);
+  // While it serves video (a late or stray ask, a web page elsewhere): it goes on, the picture with it.
+  const playing = helper('F1TVtizen1.Helper');
+  await get(playing.s, '/s/' + Buffer.from('https://ott-video-cf.formula1.com/v2/x/').toString('base64').replace(/=+$/, '') + '/audio_9.mp4');
+  assert.deepEqual(JSON.parse((await post(playing.s, '/helper/exit', 'file://')).body), { exiting: false, busy: true });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(playing.ended.n, 0);
+});
+
+test('a request that keeps failing is retried only in its batch\'s first 20 s (not ~62 s for one segment)', async () => {
+  const seg = 'https://ott-video-cf.formula1.com/v2/x/f0/seg_9.mp4';
+  let now = Date.now();
+  // Each look at the clock: 25 s later (a request that hung for its whole timeout, then failed).
+  const clock = class extends Date { static now() { now += 25000; return now; } };
+  const { s, requested } = service({ [seg]: { status: 500, body: 'busy' } }, { globals: { setTimeout, Date: clock } });
+  const err = await new Promise((resolve) => s.fetchAll([seg], (e) => resolve(e)));
+  assert.match(String(err), /HTTP 500/);
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal(requested.filter((u) => u === seg).length, 1);
+});
+
+test('a retry whose wait ends after the 20 s window is not sent: the batch fails then', async () => {
+  const seg = 'https://ott-video-cf.formula1.com/v2/x/f0/seg_9.mp4';
+  const t0 = Date.now(), reads = [0, 19900, 20500];   // the batch starts; it fails at 19.9 s; the wait ends at 20.5 s
+  const clock = class extends Date { static now() { return t0 + (reads.length > 1 ? reads.shift() : reads[0]); } };
+  const { s, requested } = service({ [seg]: { status: 503, body: 'busy' } }, { globals: { setTimeout, Date: clock } });
+  const err = await new Promise((resolve) => s.fetchAll([seg], (e) => resolve(e)));
+  assert.match(String(err), /HTTP 503/);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(requested.filter((u) => u === seg).length, 1);
 });

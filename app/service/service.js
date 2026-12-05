@@ -12,6 +12,7 @@
  *       official video, with that video's current SegmentTimeline; &notext=1 drops subtitle sets
  *   GET /log -> the last requests (kind, CDN host, status, time, error; no paths or tokens), for diagnosis
  *   POST /stitch/<id> { kind: 'hevc', ... } -> an HEVC multiview grid (stitch-hevc.js)
+ *   GET /stitch/<id>/stats -> how the helper kept up with that grid (gridStats), for the app's diagnostics
  */
 'use strict';
 
@@ -79,19 +80,32 @@ function publicHttps(u) {
   return !!m && /\.[a-z]{2,}$/i.test(m[1]) && !/(^|\.)(localhost|local|lan|home|internal)$/i.test(m[1]);
 }
 
-/** `allowed(url)`, when given, must hold for every redirect target too. */
-function fetchBuffer(target, redirects, cb, ua, allowed) {
-  var over = false;
+/*
+ * Connections kept open between requests, as browsers do. The TVs' Node (Tizen 5.5's old one up to Tizen 9's v18) opens
+ * a new TCP and TLS connection for every request by default: a multiview asks each feed's CDN for a segment every few
+ * seconds, and on Tizen 5.5 grids buffered where single feeds hardly did (diagnostics up to 2026-12-04: 21 of 37 grid
+ * sessions buffered, 2 of 124 single-feed ones). Measured from the home network: ~100 ms more per request on a new
+ * connection, before the TV's slower TLS handshake.
+ */
+var agents = { 'http:': new http.Agent({ keepAlive: true }), 'https:': new https.Agent({ keepAlive: true }) };
+var closed = false;   // replaced (onExit): its requests under way fail, and nothing opens a new connection
+
+/** `allowed(url)`, when given, must hold for every redirect target too. fresh: a new connection (see the retry below). */
+function fetchBuffer(target, redirects, cb, ua, allowed, fresh) {
+  var over = false, answer = false;
   function done(err, status, body, headers, finalUrl) { if (over) return; over = true; cb(err, status, body, headers, finalUrl); }
   // Only http(s): anything else (a missing segment URL, file://) must fail this request, not the helper.
+  if (closed) return done(new Error('helper replaced'));
   if (typeof target !== 'string' || !/^https?:\/\//.test(target)) return done(new Error('not an http(s) URL'));
   var req;
   try {
     var opts = urlLib.parse(target);
     opts.headers = { 'User-Agent': ua || browserUa || UA };
+    opts.agent = fresh ? false : agents[opts.protocol];
     req = (opts.protocol === 'http:' ? http : https).get(opts, answered);
   } catch (e) { return done(e); }
   function answered(res) {
+    answer = true;
     if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
       res.resume();
       var next;
@@ -106,9 +120,17 @@ function fetchBuffer(target, redirects, cb, ua, allowed) {
     res.on('error', function (e) { done(e); });
     res.on('aborted', function () { done(new Error('response cut off')); });
   }
-  // Answer the caller on time even if aborting emits nothing on this Node version.
-  req.setTimeout(15000, function () { done(new Error('timeout')); req.abort(); });
-  req.on('error', function (e) { done(e); });
+  // Answer the caller on time even if aborting emits nothing on this Node version. Not once answered: the connection
+  // may already serve the next request.
+  req.setTimeout(15000, function () { if (over) return; done(new Error('timeout')); req.abort(); });
+  req.on('error', function (e) {
+    // A kept connection the CDN closed while it waited fails before any answer: once more on a new one (GET only).
+    if (!answer && !fresh && !over && !closed && e && (e.code === 'ECONNRESET' || e.code === 'EPIPE' || /socket hang up/.test(e.message))) {
+      over = true;
+      return fetchBuffer(target, redirects, cb, ua, allowed, true);
+    }
+    done(e);
+  });
 }
 
 // Buffer.from is missing on very old Node versions; new Buffer() is deprecated on new ones.
@@ -318,6 +340,19 @@ function handle(req, res) {
     bundleUpdates.setChannel(name);
     return send(res, 200, toBuf(JSON.stringify({ ok: true, channel: name })), 'application/json');
   }
+  // The app found this helper running from another install of it (a copy that outlived a reinstall): it ends, and the
+  // app starts one from the install it has. Only the app's own pages may ask.
+  if (u.pathname === '/helper/exit' && req.method === 'POST') {
+    var page = req.headers && req.headers.origin;
+    if (page && page !== 'null' && page !== 'file://') return send(res, 403, toBuf('local page required'));
+    // Never while it serves video (a late or stray ask; a sandboxed web page can send this too): the app relaunches a
+    // helper that ended when it next needs one, a playing picture would just stop.
+    var busy = recent.some(function (e) { return e.kind !== 'other' && Date.now() - Date.parse(e.at) < 15000; });
+    var ours = ownProcess() && !busy;
+    send(res, 200, toBuf(JSON.stringify({ exiting: ours, busy: busy })), 'application/json');
+    if (ours) setTimeout(quit, 100);   // once the answer is out
+    return;
+  }
   if (u.pathname === '/updates/check' && req.method === 'POST') {
     var origin = req.headers && req.headers.origin;
     if (origin && origin !== 'null' && origin !== 'file://') return send(res, 403, toBuf('local page required'));
@@ -389,7 +424,7 @@ function handle(req, res) {
       if (err) return send(res, 502, toBuf(String(err)));
       if (status !== 200) return send(res, status, body);
       send(res, 200, patchSenc(body), headers['content-type'] || 'video/mp4');
-    });
+    }, null, publicHttps);
   }
 
   send(res, 404, toBuf('not found'));
@@ -420,16 +455,20 @@ function hevcSegmentUrl(feed, n) {
  * plus `playlist` (the first feed's variant playlist, which video.m3u8 follows: replays and live alike) and `master`
  * (the HLS master the app made, served as master.m3u8: its video variant is video.m3u8, its sound and subtitles F1's).
  */
-function hevcGridPost(res, id, body) {
+function hevcGridPost(res, id, body, cancelled) {
   buildGrid(body, function (status, err, grid, site) {
     res.f1 = { probe: +body.probe || 0, ts: !!(grid && grid.ts) };
     if (err) return send(res, status, toBuf(err), null, site);
+    if (cancelled && cancelled()) return;   // nobody waits for it: not kept (it could push out the grid that plays)
     stitches[id] = grid;
-    var ids = Object.keys(stitches);
-    if (ids.length > 2) delete stitches[ids[0]];
+    sample(grid.stats.stitch, grid.probeMs);
+    // Two grids at most (a 4K grid's segments are large): the other one used longest ago goes, never the playing one.
+    var others = Object.keys(stitches).filter(function (k) { return k !== id; });
+    if (others.length > 1) delete stitches[others.sort(function (a, b) { return stitches[a].at - stitches[b].at; })[0]];
+    sweepSoon();
     send(res, 201, toBuf(JSON.stringify(grid.info)), 'application/json');
     warmNext(grid, grid.cache[0].number);
-  });
+  }, cancelled);
 }
 
 /**
@@ -437,17 +476,24 @@ function hevcGridPost(res, id, body) {
  * layout). AVPlay keeps the init segment it has; the new segments carry their own parameter sets (hev1).
  * Takes effect for every segment built from now on.
  */
-function hevcRegridPost(res, id, body) {
+function hevcRegridPost(res, id, body, cancelled) {
   var old = stitches[id];
   if (!old || old.kind !== 'hevc') return send(res, 404, toBuf('no such grid'));
   if (!!body.live !== old.live) return send(res, 400, toBuf('live and replay grids differ'));
   buildGrid(body, function (status, err, grid, site) {
     if (err) return send(res, status, toBuf(err), null, site);
+    if (cancelled && cancelled()) return;   // the page gave up on it: the running arrangement stays
     // The licence AVPlay has is for the running grid's key.
     if (grid.cfg.enc !== old.cfg.enc) return send(res, 422, toBuf('the new feeds are encrypted differently'));
     // The player keeps the running grid's manifest: shorter replay feeds would leave its last segments missing.
     if (!grid.live && grid.count < old.count) return send(res, 422, toBuf('the new feeds are shorter than the running grid'));
     grid.init = old.init;
+    // A feed swap is part of the same viewing; another layout starts a new one (js/diag-play.js), with its own counts.
+    if (grid.layoutKey === old.layoutKey) {
+      grid.stats = old.stats;
+      old.cache.forEach(function (c) { if (!c.served) grid.stats.unused++; });
+    }
+    sample(grid.stats.stitch, grid.probeMs);
     // Builds under way finish for whoever asked for them, in the old arrangement; a request from now on gets the
     // new one (grid.pending starts empty), or the picture would switch back for a segment and the frames not match.
     stitches[id] = grid;
@@ -455,7 +501,7 @@ function hevcRegridPost(res, id, body) {
     grid.info.from = grid.cache[0].number;
     send(res, 200, toBuf(JSON.stringify(grid.info)), 'application/json');
     warmNext(grid, grid.cache[0].number);
-  });
+  }, cancelled);
 }
 
 /**
@@ -474,8 +520,11 @@ function failureSite(e) {
   return h;
 }
 
-/** Fetches the feeds' init and probe segments, prepares the grid and stitches the probe; cb(status, error, grid). */
-function buildGrid(body, cb) {
+/**
+ * Fetches the feeds' init and probe segments, prepares the grid and stitches the probe; cb(status, error, grid).
+ * cancelled(): the page gave up meanwhile.
+ */
+function buildGrid(body, cb, cancelled) {
   var feeds = body && Array.isArray(body.feeds) ? body.feeds : [];
   if (feeds.length < 1 || feeds.length > 9) return cb(400, 'need 1-9 feeds');
   var ts = feeds.some(function (f) { return f && f.ts; });
@@ -506,6 +555,8 @@ function buildGrid(body, cb) {
   }
   fetchInputs(all, function (err, got) {
     if (err) return cb(502, String(err));
+    if (cancelled && cancelled()) return cb(499, 'cancelled');   // given up meanwhile: no preparing or stitching
+    var t1 = Date.now();
     try {
       var inits = [], firsts = [];
       if (ts) {
@@ -525,6 +576,7 @@ function buildGrid(body, cb) {
       var warm = stitchHevc.gridSegment(firsts, g.cfg);
       cb(200, null, { kind: 'hevc', live: live, ts: ts, feeds: feeds, count: count, init: g.init, cfg: g.cfg, cache: [{ number: probe, body: warm }],
         pending: {}, at: Date.now(), ua: ua, playlist: ts ? body.playlist : null, master: ts ? body.master : null, asked: probe,
+        layoutKey: JSON.stringify(body.layout || 'grid2x2'), stats: newStats(), probeMs: Date.now() - t1,
         info: { width: g.width, height: g.height, codecs: g.codecs } });
     } catch (e) { cb(422, String(e && e.message || e), null, failureSite(e)); }
   }, 2, ua, live || ts);
@@ -556,6 +608,30 @@ function keepInput(u, body) {
   inputs = inputs.filter(function (c) { return c.url !== u; });
   inputs.push({ url: u, body: body, at: Date.now() });
   if (inputs.length > 12) inputs.shift();
+  sweepSoon();
+}
+
+/*
+ * Grids no one has asked for in two minutes (the viewer left multiview, or paused) drop their segments, and inputs older
+ * than their minute go: a 4K grid keeps up to four segments of ~20 MB (Codex review 2026-12-05). Checked every minute
+ * while anything is kept, no timer otherwise. A grid asked for again builds its segments anew.
+ */
+var IDLE_MS = 120000, sweeper = null;
+function sweepSoon() {
+  if (sweeper) return;
+  sweeper = setInterval(sweep, 60000);
+  if (sweeper.unref) sweeper.unref();
+}
+function sweep() {
+  var now = Date.now(), kept = false;
+  Object.keys(stitches).forEach(function (k) {
+    var s = stitches[k];
+    if (now - s.at > IDLE_MS && !Object.keys(s.pending || {}).length) s.cache = [];
+    if (s.cache.length) kept = true;
+  });
+  inputs = inputs.filter(function (c) { return now - c.at < 60000; });
+  if (inputs.length) kept = true;
+  if (!kept) { clearInterval(sweeper); sweeper = null; }
 }
 
 /** fetchAll with the grid input cache: answers from it, and keeps what it fetched. */
@@ -570,22 +646,33 @@ function fetchInputs(urls, cb, parallel, ua, missing) {
   }, parallel, ua, missing);
 }
 
+// Retries start only in a batch's first 20 s: one request that hung for its whole 15 s timeout isn't tried three more
+// times (up to ~62 s for one segment before: Codex review 2026-12-05).
+var RETRY_MS = 20000;
 function fetchAll(urls, cb, parallel, ua, missing) {
-  var out = [], left = urls.length, failed = false, next = 0, limit = parallel || urls.length;
+  var out = [], left = urls.length, failed = false, next = 0, limit = parallel || urls.length, began = Date.now();
+  function inWindow() { return Date.now() - began < RETRY_MS; }
   function start(i) {
     (function attempt(tries) {
+      if (failed) return;   // another feed's request failed the batch while this one waited to try again
       fetchBuffer(urls[i], 3, function (err, status, body) {
         if (failed) return;
-        if ((err || status === 403 || status === 429 || status >= 500 || (missing && status === 404)) && tries < 3) return setTimeout(function () { attempt(tries + 1); }, 300 * (tries + 1));
-        if (err || status !== 200) {
-          failed = true;
-          var why = err ? String(err).replace(/https?:\/\/\S*/g, '') : 'HTTP ' + status;
-          return cb(new Error(why + ' (request ' + i + ', ' + (urlLib.parse(urls[i]).host || '') + ')'));
+        function settle() {
+          if (failed) return;
+          if (err || status !== 200) {
+            failed = true;
+            var why = err ? String(err).replace(/https?:\/\/\S*/g, '') : 'HTTP ' + status;
+            return cb(new Error(why + ' (request ' + i + ', ' + (urlLib.parse(urls[i]).host || '') + ')'));
+          }
+          out[i] = body;
+          if (--left === 0) return cb(null, out);
+          if (next < urls.length) start(next++);
         }
-        out[i] = body;
-        if (--left === 0) return cb(null, out);
-        if (next < urls.length) start(next++);
-      }, ua);
+        var again = (err || status === 403 || status === 429 || status >= 500 || (missing && status === 404)) && tries < 3;
+        // The window is checked again when the wait ends: a retry due after it is this request's failure.
+        if (again && inWindow()) return setTimeout(function () { if (inWindow()) attempt(tries + 1); else settle(); }, 300 * (tries + 1));
+        settle();
+      }, ua, publicHttps);
     })(0);
   }
   while (next < Math.min(limit, urls.length)) start(next++);
@@ -593,10 +680,14 @@ function fetchAll(urls, cb, parallel, ua, missing) {
 
 function stitchRequest(req, res, u) {
   if (!stitchHevc) return send(res, 501, toBuf('stitching unavailable'));
-  var m = /^\/stitch\/([a-z0-9-]{1,64})(?:\.mpd|\/(init\.mp4|audio-init\.mp4|a?\d+\.m4s|layout|prepare|master\.m3u8|video\.m3u8))?$/.exec(u.pathname);
+  var m = /^\/stitch\/([a-z0-9-]{1,64})(?:\.mpd|\/(init\.mp4|audio-init\.mp4|a?\d+\.m4s|layout|prepare|stats|master\.m3u8|video\.m3u8))?$/.exec(u.pathname);
   if (!m) return send(res, 404, toBuf('not found'));
   var id = m[1], what = m[2] || (/\.mpd$/.test(u.pathname) ? 'mpd' : null);
   if (req.method === 'POST' && (!what || what === 'layout' || what === 'prepare')) {
+    // The page gave up on this preparation (its deadline aborted the request): the build stops and isn't kept, where
+    // the TV's browser can abort (AbortController, Chromium 66+); older ones wait for the answer.
+    var gone = false, cancelled = function () { return gone; };
+    res.on('close', function () { gone = true; });
     var chunks = [], size = 0;
     req.on('data', function (b) { size += b.length; if (size <= 2 * 1024 * 1024) chunks.push(b); });
     req.on('end', function () {
@@ -614,8 +705,8 @@ function stitchRequest(req, res, u) {
       body.prepareOnly = true;
       return buildGrid(body, function (status, err) { send(res, status, toBuf(err || '')); });
     }
-    if (what === 'layout') return hevcRegridPost(res, id, body);
-    if (body.kind === 'hevc') return hevcGridPost(res, id, body);
+    if (what === 'layout') return hevcRegridPost(res, id, body, cancelled);
+    if (body.kind === 'hevc') return hevcGridPost(res, id, body, cancelled);
     return send(res, 400, toBuf('need kind hevc'));
   }
   var s = stitches[id];
@@ -629,14 +720,19 @@ function stitchRequest(req, res, u) {
   }
   if (what === 'video.m3u8') return s.playlist ? tmPlaylist(res, s) : send(res, 404, toBuf('not found'));
   if (what === 'init.mp4') return send(res, 200, s.init, 'video/mp4');
+  if (what === 'stats') return send(res, 200, toBuf(JSON.stringify(gridStats(s.stats))), 'application/json');
   var number = parseInt(what, 10);
   if (!(number >= 0 && number < s.count)) return send(res, 404, toBuf('no such segment'));
   s.asked = number;   // where the player is: the background fetches follow it (a seek back included)
   // Also when this one is ready already: a request answered from the cache started nothing ahead, so every third
   // segment was built while the player waited (QE55Q77A, Big + 2, 2026-12-02).
   setTimeout(function () { aheadOf(s, number + 1); }, 0);
+  var asked = Date.now(), ready = s.cache.some(function (c) { return c.number === number; }), gone = false;
+  // Closed before the answer (Node 4 and later alike): the player gave up on it (a seek, its own timeout).
+  res.on('close', function () { gone = true; });
   segmentFor(s, number, function (status, body, timing) {
     res.f1 = timing;
+    if (status === 200 && !gone) served(s, number, ready ? null : Date.now() - asked);
     send(res, status, body, status === 200 ? 'video/mp4' : 'text/plain', status === 200 ? null : timing && timing.site);
   });
 }
@@ -723,6 +819,38 @@ function tmRewriteWhole(text, iv) {
 }
 
 /**
+ * How the helper keeps up with a grid, for the app's diagnostics (playback.summary): the segments the player got, how
+ * many it waited for (not built yet when asked) and its longest wait; fetch and stitch times of every segment built
+ * (ahead of the player too, and a grid's first one, whose inputs may come from the preparation: no fetch time; a
+ * player_tm grid's conversion counts as stitching); built ones it never got (unused, a feed swap's leftovers too).
+ * Times keep the last 1000 for the median (1.6 h), and the longest over all. Kept whether or not the viewer shares
+ * diagnostics: two numbers and a flag a segment (every 5.76 s), ~16 KB a grid, next to a 0.2 s stitch.
+ */
+function newStats() { return { segments: 0, waited: 0, waitMax: 0, unused: 0, fetch: { last: [], max: 0 }, stitch: { last: [], max: 0 } }; }
+function sample(times, ms) {
+  times.last.push(ms);
+  if (times.last.length > 1000) times.last.shift();
+  if (ms > times.max) times.max = ms;
+}
+/** The player got segment `number`: waited is how long it waited for it, null when it was built already. */
+function served(s, number, waited) {
+  var st = s.stats;
+  st.segments++;
+  if (waited != null) { st.waited++; if (waited > st.waitMax) st.waitMax = waited; }
+  s.cache.forEach(function (c) { if (c.number === number) c.served = true; });
+}
+function gridStats(st) {
+  function median(times) {
+    if (!times.last.length) return null;
+    var v = times.last.slice().sort(function (a, b) { return a - b; });
+    return v[Math.floor((v.length - 1) / 2)];
+  }
+  return { segments: st.segments, waited: st.waited, waitMaxMs: st.waitMax, unused: st.unused,
+    fetchP50Ms: median(st.fetch), fetchMaxMs: st.fetch.last.length ? st.fetch.max : null,
+    stitchP50Ms: median(st.stitch), stitchMaxMs: st.stitch.last.length ? st.stitch.max : null };
+}
+
+/**
  * Segment `number` of a grid: from the cache, from a build already under way, or built now (the feeds'
  * segments fetched and stitched). cb(status, body, timing). The cache keeps a few: a 4K grid's is ~20 MB.
  */
@@ -745,12 +873,13 @@ function segmentFor(s, number, cb) {
   if (segUrls.some(function (u) { return u == null; })) return answer(404, toBuf('no such segment'));
   fetchAll(segUrls, function (err, segs) {
     timing.fetchMs = Date.now() - t0;
+    if (!err) sample(s.stats.fetch, timing.fetchMs);
     if (err) return answer(502, toBuf(String(err)));
     // The player asks for one segment at a time, and fetching the feeds takes most of a segment's length, so the next
     // one's fetch starts now, while this one is stitched (two ahead at most). Every kind of grid: clear HEVC grids were
     // built only when asked, fetch then stitch, and a Tizen 5.5 TV (Node 4) fell behind after ~30 s, buffering in every
     // multiview (#6, 2026-11-30); player_tm grids already did this.
-    if (number + 1 <= s.asked + 2) setTimeout(function () { aheadOf(s, number + 1); }, 0);
+    if (number + 1 >= s.asked && number + 1 <= s.asked + 2) setTimeout(function () { aheadOf(s, number + 1); }, 0);
     var out, t1 = Date.now();
     try {
       if (s.ts) {
@@ -765,9 +894,11 @@ function segmentFor(s, number, cb) {
     }
     catch (e) { timing.site = failureSite(e); return answer(422, toBuf(String(e && e.message || e))); }
     timing.stitchMs = Date.now() - t1;
+    sample(s.stats.stitch, timing.stitchMs);
     timing.mb = Math.round(out.length / 1e5) / 10;
     s.cache.push({ number: number, body: out });
-    if (s.cache.length > 4) s.cache.shift();
+    if (s.cache.length > 4 && !s.cache.shift().served) s.stats.unused++;
+    sweepSoon();   // a grid resumed after it gave its segments back keeps them again
     answer(200, out);
   }, 0, s.ua, s.live);
 }
@@ -778,7 +909,8 @@ function segmentFor(s, number, cb) {
  */
 function aheadOf(s, number) {
   if (Object.keys(stitches).every(function (k) { return stitches[k] !== s; })) return;   // replaced meanwhile
-  for (var n = number; n < s.count && n <= s.asked + 2; n++) {
+  // From where the player is: after a seek forward, a build finishing behind it starts nothing in what it skipped.
+  for (var n = Math.max(number, s.asked); n < s.count && n <= s.asked + 2; n++) {
     if (s.pending && s.pending[n]) return;
     if (!s.cache.some(function (c) { return c.number === n; })) return segmentFor(s, n, function () {});
   }
@@ -791,12 +923,28 @@ function aheadOf(s, number) {
 function warmNext(s, number) {
   if (s.kind !== 'hevc') return;
   if (number + 1 < s.count) segmentFor(s, number + 1, function () {
-    if (stitches[Object.keys(stitches).filter(function (k) { return stitches[k] === s; })[0]] && number + 2 < s.count) segmentFor(s, number + 2, function () {});
+    // Not when the player went elsewhere meanwhile (a resume further on, a seek): aheadOf follows it there.
+    if (stitches[Object.keys(stitches).filter(function (k) { return stitches[k] === s; })[0]] && number + 2 < s.count &&
+      number + 2 >= s.asked && number + 2 <= s.asked + 2) segmentFor(s, number + 2, function () {});
   });
 }
 
+/*
+ * Ending this helper process, as Samsung's guide ends a Node service (the shell's onExit follows): only when the TV says
+ * this process is our helper (a wrt:service copy may run in a host shared with other apps' services: unmeasured). The
+ * shell has its own for a copy that never gets the port (shell/service.js quit); this one reaches older shells too.
+ */
+function ownProcess() {
+  try { return tizen.application.getCurrentApplication().appInfo.id === PACKAGE + '.Helper'; } catch (e) { return false; }
+}
+function quit() {
+  try { tizen.application.getCurrentApplication().exit(); } catch (e) { console.log('exit failed: ' + e); }
+}
+var PACKAGE = 'F1TVtizen1';
+
 var bundleUpdates = null;   // the update downloader (updates.js), when the launcher's shell runs this helper
 function start(options) {
+  closed = false;
   if (options && options.launcher && !bundleUpdates) {
     try { bundleUpdates = require('./updates').create(options.launcher); bundleUpdates.start(); }
     catch (e) { console.log('updates unavailable: ' + e); bundleUpdates = null; }
@@ -813,6 +961,10 @@ module.exports.onStart = start;
 module.exports.useHdrVideo = useHdrVideo;
 module.exports.onRequest = start;
 module.exports.onExit = function () {
+  // A replaced helper leaves no connections open behind it, and opens none for the requests it had under way.
+  closed = true;
+  if (sweeper) { clearInterval(sweeper); sweeper = null; }
+  Object.keys(agents).forEach(function (k) { agents[k].destroy(); });
   if (bundleUpdates) bundleUpdates.stop();
   bundleUpdates = null;
   if (server) server.close();

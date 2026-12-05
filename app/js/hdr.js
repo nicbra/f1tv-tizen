@@ -546,7 +546,8 @@ var HdrStream = (function () {
           };
           return Promise.all([encrypted ? (want51 ? surround(feeds[lead].master, feeds[lead].masterUrl, source.epoch, until) : []) : clearAudio(),
             encrypted ? source.subtitles : subtitleTracks(io, feeds[lead], base),
-            fetch(LOCAL + '/stitch/' + id, { method: 'POST', body: JSON.stringify(body) }).then(function (r) {
+            // The preparation's signal: given up (timed out, failed), the helper hears it and stops building.
+            fetch(LOCAL + '/stitch/' + id, { method: 'POST', body: JSON.stringify(body), signal: io.signal }).then(function (r) {
               return r.text().then(function (text) { if (!r.ok) return helperFail(r, text); return JSON.parse(text); });
             })]).then(function (done) {
             var audio = done[0], subtitles = done[1], info = done[2];
@@ -736,7 +737,7 @@ var HdrStream = (function () {
           if (timing.timescale !== clock.timescale || timing.baseTime !== timeOf(clock, feeds[0].recent)) return fail('HLS and DASH timelines differ');
           var body = { kind: 'hevc', layout: layout, live: true, probe: probe, ua: navigator.userAgent,
             feeds: feeds.map(function (f) { return { init: f.init, media: f.media, absolute: true }; }) };
-          return fetch(LOCAL + '/stitch/' + id, { method: 'POST', body: JSON.stringify(body) }).then(function (r) {
+          return fetch(LOCAL + '/stitch/' + id, { method: 'POST', body: JSON.stringify(body), signal: io.signal }).then(function (r) {
             return r.text().then(function (txt) {
               if (!r.ok) return helperFail(r, txt);
               var info = JSON.parse(txt), local = LOCAL + '/stitch/' + id;
@@ -1022,7 +1023,7 @@ var HdrStream = (function () {
           return tpl ? { init: f.init, media: tpl.media, startNumber: tpl.startNumber, count: f.urls.length } : { init: f.init, urls: f.urls };
         });
       }
-      return fetch(LOCAL + '/stitch/' + opts.id + (opts.prepareOnly ? '/prepare' : '/layout'), { method: 'POST', body: JSON.stringify(body) }).then(function (r) {
+      return fetch(LOCAL + '/stitch/' + opts.id + (opts.prepareOnly ? '/prepare' : '/layout'), { method: 'POST', body: JSON.stringify(body), signal: io.signal }).then(function (r) {
         if (opts.prepareOnly) return r.ok ? null : r.text().then(function (txt) { return helperFail(r, txt); });
         return r.text().then(function (txt) {
           if (!r.ok) return helperFail(r, txt);

@@ -466,10 +466,11 @@ function gridSegment(segs, cfg) {
       pendingClear = 0;
     }
     if (pendingClear) sampleSubs.push([pendingClear, 0]);   // the frame ends with clear bytes (filler)
-    var sample = concat(chunks);
-    data.push(sample); sizes.push(sample.length); subs.push(sampleSubs);
+    var size = 0;
+    for (k = 0; k < chunks.length; k++) size += chunks[k].length;
+    data.push(chunks); sizes.push(size); subs.push(sampleSubs);
   }
-  return h.buildSegment(A, sizes, subs, concat(data));
+  return h.buildSegment(A, sizes, subs, data);   // the chunks copied once, into the segment
 }
 
 /**

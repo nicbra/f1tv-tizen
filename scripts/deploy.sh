@@ -69,6 +69,10 @@ cmd_build() {
     [[ ! -f "$ROOT/local/icon.png" ]] || cp "$ROOT/local/icon.png" "$source/img/icon.png"
     [[ ! -f "$ROOT/local/logo.png" ]] || cp "$ROOT/local/logo.png" "$source/img/logo.png"
     [[ ! -d "$ROOT/local/app" ]] || cp -r "$ROOT/local/app/." "$source/"
+    # Each personal build its own version (from the clock; Tizen allows 0-255 and 0-65535): the TV's helper loads new
+    # code only when the version changes, and its process outlives reinstalls and the TV's standby.
+    local s; s="$(date +%s)"
+    sed -i -E "0,/ version=\"0\.0\.0\"/s// version=\"0.$(( s / 65536 % 256 )).$(( s % 65536 ))\"/" "$source/config.xml"
   fi
   node "${BUILD_SCRIPT:-$ROOT/scripts/build-bundle.js}" "$source" "${SHELL_SRC:-$ROOT/shell}" "$ROOT/build"
   if [[ "${RELEASE:-}" != 1 ]]; then

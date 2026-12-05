@@ -11,23 +11,28 @@ var Timing = (function () {
 
   var incidents = {};   // timing incidents sent this session, per category (at most five each)
 
-  /** A timing failure or a recovered live feed, for the diagnostics upload (since: when it began, if it began earlier). */
-  function diagnose(category, reconnect, since) {
+  /**
+   * A timing failure or a recovered live feed, for the diagnostics upload (since: when it began, if it began earlier;
+   * status: the HTTP status F1's server refused with).
+   */
+  function diagnose(category, reconnect, since, status) {
     if (typeof DiagUpload === 'undefined' || !DiagUpload.enabled()) return;
     if (since && !DiagUpload.covers(since)) return;   // it began before the viewer said yes
     var cats = ['network', 'timeout', 'http', 'parse', 'worker', 'archive_unavailable', 'disconnected', 'other', 'unknown'];
     if (cats.indexOf(category) < 0) category = 'other';
     incidents[category] = (incidents[category] || 0) + 1;
     if (incidents[category] > 5) return;
-    DiagUpload.event('timing.feed_error', { error_category: category, reconnect_outcome: reconnect }, 'warn');
+    var f = { error_category: category, reconnect_outcome: reconnect };
+    if (category === 'http' && status >= 100 && status <= 599 && status === Math.floor(status)) f.http_status = status;
+    DiagUpload.event('timing.feed_error', f, 'warn');
   }
 
   function onMessage(e) {
     var m = e.data;
     if (m.type === 'loaded') ready = true;
     else if (m.type === 'markers') marks = m.markers || null;
-    else if (m.type === 'diag') diagnose(m.category, m.reconnect === 'reconnected' ? 'reconnected' : 'failed', m.since);
-    else if (m.type === 'error') { diagnose(m.category || 'unknown', 'not_attempted'); failed(loadedKey); }
+    else if (m.type === 'diag') diagnose(m.category, m.reconnect === 'reconnected' ? 'reconnected' : 'failed', m.since, m.status);
+    else if (m.type === 'error') { diagnose(m.category || 'unknown', 'not_attempted', null, m.status); failed(loadedKey); }
     else if (m.type === 'state' && waiting[m.id]) { waiting[m.id](m.state); delete waiting[m.id]; }
   }
 

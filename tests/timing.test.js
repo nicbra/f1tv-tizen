@@ -7,7 +7,7 @@ const vm = require('node:vm');
  * Loads timing.js with a fake Worker (its messages are recorded) and a fetch for the season index;
  * exists(url) says which other archive files exist.
  */
-function timing(index, exists) {
+function timing(index, exists, extra) {
   const workers = [];
   class Worker {
     constructor(src) { this.src = src; this.sent = []; workers.push(this); }
@@ -19,7 +19,7 @@ function timing(index, exists) {
     if (!url.endsWith('/Index.json')) return { ok: !!exists && exists(url), text: async () => '' };
     return index ? { ok: true, text: async () => '﻿' + JSON.stringify(index) } : { ok: false, text: async () => '' };
   };
-  const context = vm.createContext({ Worker, fetch, setTimeout, Date, JSON });
+  const context = vm.createContext(Object.assign({ Worker, fetch, setTimeout, Date, JSON }, extra));
   vm.runInContext(readFileSync('app/js/timing.js', 'utf8'), context);
   return { Timing: context.Timing, workers, fetches };
 }
@@ -240,4 +240,20 @@ test('markers come from the worker once timing is loaded, and go with stop', asy
   assert.deepEqual(Timing.markers(), marks);
   Timing.stop();
   assert.equal(Timing.markers(), null);
+});
+
+test('a timing archive or live feed F1 refused: the diagnostics say with which HTTP status (Tizen 5.5: SessionInfo 403)', async () => {
+  const sent = [];
+  const DiagUpload = { enabled: () => true, covers: () => true, event: (name, fields) => sent.push({ name, fields: Object.assign({}, fields) }) };
+  const { Timing, workers } = timing({ Meetings: [{ Key: 1252, Sessions: [{ Key: 9662, Name: 'Grand Prix', Path: '2024/race/' }] }] }, null, { DiagUpload });
+  Timing.load({ title: 'Race Replay', series: 'FORMULA 1', meeting: 'Abu Dhabi Grand Prix', meetingKey: '1252', sessionKey: '9662', year: '2024',
+    start: 1733662800000 }, 'T', false);
+  await tick(); await tick();
+  workers[0].onmessage({ data: { type: 'error', message: 'SessionInfo: HTTP 403', category: 'http', status: 403 } });
+  workers[0].onmessage({ data: { type: 'diag', category: 'http', status: 503, reconnect: 'reconnected', since: null } });
+  workers[0].onmessage({ data: { type: 'diag', category: 'network', status: null, reconnect: 'failed', since: null } });
+  assert.deepEqual(sent.map((e) => e.fields), [
+    { error_category: 'http', reconnect_outcome: 'not_attempted', http_status: 403 },
+    { error_category: 'http', reconnect_outcome: 'reconnected', http_status: 503 },
+    { error_category: 'network', reconnect_outcome: 'failed' }]);
 });

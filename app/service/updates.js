@@ -127,6 +127,9 @@ function create(launcher, deps) {
             if (err) return failed(err);
             // Test versions turned off while this one downloaded: not installed (Codex review 2026-11-27).
             if (r.prerelease && wanted() !== 'prerelease') return skip('Test versions turned off');
+            // Playback began while it downloaded: installing (checks, unpacking, file writes) would stall the helper
+            // that serves it. Put off like a download; the next check after playback fetches it again.
+            if (launcher.status().playing) { deferred = true; return finish(); }
             try { launcher.install(raw, sig, archive); } catch (e) { return failed(e); }
             installed = true;
             finish();

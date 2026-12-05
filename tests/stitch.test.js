@@ -223,11 +223,12 @@ test('HEVC: the tiled picture shows each feed, keyframes bit for bit', { skip: !
 
 /**
  * service.js with a fake CDN that serves `routes` (url -> Buffer), recording each request's user agent.
- * gate(url): a promise to hold that answer until it settles, or null.
+ * gate(url): a promise to hold that answer until it settles, or null. globals: replaces the helper's (a clock, timers).
  */
-function helper(routes, gate) {
+function helper(routes, gate, globals) {
   const requested = [];
   const lib = {
+    Agent: function Agent() {},   // as Node's: the helper keeps its connections in one
     get(opts, cb) {
       requested.push({ href: opts.href, ua: opts.headers && opts.headers['User-Agent'] });
       const body = routes[opts.href];
@@ -241,8 +242,8 @@ function helper(routes, gate) {
   };
   const modules = { http: lib, https: lib, url, './stitch': st, './stitch-hevc': hv };
   const module = { exports: {} };
-  const context = vm.createContext({ require: (name) => modules[name], module, Buffer, Uint8Array, console, Date, setTimeout, clearTimeout,
-    process: { version: 'v4.4.3' } });
+  const context = vm.createContext({ require: (name) => modules[name], module, Buffer, Uint8Array, console, Date, setTimeout, clearTimeout, setInterval, clearInterval,
+    process: { version: 'v4.4.3' }, ...(globals || {}) });
   vm.runInContext(readFileSync(path.join(__dirname, '../app/service/service.js'), 'utf8'), context);
   return { s: context, requested };
 }
@@ -251,7 +252,7 @@ function call(s, method, p, body) {
   return new Promise((resolve) => {
     const req = new EventEmitter();
     Object.assign(req, { url: p, method });
-    const res = { writeHead(status, headers) { this.status = status; this.headers = headers; }, end(b) { resolve({ status: this.status, body: b, headers: this.headers }); } };
+    const res = Object.assign(new EventEmitter(), { writeHead(status, headers) { this.status = status; this.headers = headers; }, end(b) { resolve({ status: this.status, body: b, headers: this.headers }); } });
     s.handle(req, res);
     setImmediate(() => { if (body != null) req.emit('data', Buffer.from(body)); req.emit('end'); });
   });
@@ -302,6 +303,131 @@ test('clear HEVC grids are built two segments ahead of the player, like player_t
   await new Promise((r) => setTimeout(r, 200));
   const after = [...new Set(requested.map((r) => +(/seg_(\d+)\.mp4$/.exec(r.href) || [])[1]).filter((n) => n >= 7))];
   assert.ok(after.includes(15), 'the next one built: ' + after.sort((a, b) => a - b));
+});
+
+test('after a seek forward the helper builds where the player is, not the stretch it skipped', async () => {
+  const routes = {};
+  [0, 1, 2, 3].forEach((i) => { const c = clip('hevc' + i); routes[CDN + 'f' + i + '/init.mp4'] = c.init; for (let n = 7; n < 17; n++) routes[CDN + 'f' + i + '/seg_' + n + '.mp4'] = c.seg; });
+  // The segment after the start is slow to come: the viewer jumps ahead while it is under way.
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const { s, requested } = helper(routes, (href) => (/seg_8\.mp4$/.test(href) ? held : null));
+  const feeds = [0, 1, 2, 3].map((i) => ({ init: CDN + 'f' + i + '/init.mp4', media: CDN + 'f' + i + '/seg_$Number$.mp4', startNumber: 7, count: 10 }));
+  assert.equal((await call(s, 'POST', '/stitch/g7', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds }))).status, 201);
+  assert.equal((await call(s, 'GET', '/stitch/g7/7.m4s')).status, 200);
+  release();
+  await new Promise((r) => setTimeout(r, 300));
+  const fetched = [...new Set(requested.map((r) => +(/seg_(\d+)\.mp4$/.exec(r.href) || [])[1]))].sort((a, b) => a - b);
+  assert.ok(![9, 10, 11, 12, 13].some((n) => fetched.includes(n)), 'segments the player skipped were downloaded: ' + fetched);
+  assert.ok([14, 15, 16].every((n) => fetched.includes(n)), 'where the player is, and ahead of it: ' + fetched);
+});
+
+test('the helper says how it kept up with a grid: segments the player got, waits, fetch and stitch times, builds never used', async () => {
+  const routes = {};
+  [0, 1, 2, 3].forEach((i) => { const c = clip('hevc' + i); routes[CDN + 'f' + i + '/init.mp4'] = c.init; for (let n = 7; n < 17; n++) routes[CDN + 'f' + i + '/seg_' + n + '.mp4'] = c.seg; });
+  const { s } = helper(routes);
+  const feeds = (order) => order.map((i) => ({ init: CDN + 'f' + i + '/init.mp4', media: CDN + 'f' + i + '/seg_$Number$.mp4', startNumber: 7, count: 10 }));
+  const stats = async () => { const r = await call(s, 'GET', '/stitch/g8/stats'); assert.equal(r.status, 200); return JSON.parse(r.body); };
+  const settle = () => new Promise((r) => setTimeout(r, 200));
+  assert.equal((await call(s, 'POST', '/stitch/g8', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds: feeds([0, 1, 2, 3]) }))).status, 201);
+  await settle();
+  // The player starts further on (a resume): it waits for that one; the next was built ahead meanwhile.
+  assert.equal((await call(s, 'GET', '/stitch/g8/5.m4s')).status, 200);
+  await settle();
+  assert.equal((await call(s, 'GET', '/stitch/g8/6.m4s')).status, 200);
+  await settle();
+  const got = await stats();
+  assert.equal(got.segments, 2);
+  assert.equal(got.waited, 1, 'only the first was not ready');
+  assert.ok(got.waitMaxMs >= 0);
+  for (const k of ['fetchP50Ms', 'fetchMaxMs', 'stitchP50Ms', 'stitchMaxMs']) assert.ok(Number.isInteger(got[k]) && got[k] >= 0, k + ': ' + got[k]);
+  assert.ok(got.fetchMaxMs >= got.fetchP50Ms && got.stitchMaxMs >= got.stitchP50Ms);
+  assert.ok(got.unused >= 1, 'the start it prepared before the player went to 5 was never used: ' + got.unused);
+  // Other feeds in the same layout: the same viewing, its counts go on; what was built ahead in the old arrangement is
+  // never played. Another layout: a new viewing, from zero (but for its first segment, stitched when it is made).
+  assert.equal((await call(s, 'POST', '/stitch/g8/layout', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', probe: 6, feeds: feeds([3, 2, 1, 0]) }))).status, 200);
+  const swapped = await stats();
+  assert.equal(swapped.segments, 2);
+  assert.ok(swapped.unused > got.unused, 'the segments built ahead before the swap were never played: ' + swapped.unused);
+  assert.equal((await call(s, 'POST', '/stitch/g8/layout', JSON.stringify({ kind: 'hevc', layout: { feeds: 4, cols: 4, rows: 1, cells: [[0, 0], [1, 0], [2, 0], [3, 0]] }, probe: 6,
+    feeds: feeds([3, 2, 1, 0]) }))).status, 200);
+  const fresh = await stats();
+  assert.deepEqual([fresh.segments, fresh.waited, fresh.unused, fresh.fetchP50Ms], [0, 0, 0, null]);
+  assert.ok(Number.isInteger(fresh.stitchMaxMs), 'its first segment was stitched: ' + fresh.stitchMaxMs);
+  assert.equal((await call(s, 'GET', '/stitch/none/stats')).status, 404);
+});
+
+test('a segment the player gave up on before it came (a seek, its own timeout) is not counted as one it got', async () => {
+  const routes = {};
+  [0, 1, 2, 3].forEach((i) => { const c = clip('hevc' + i); routes[CDN + 'f' + i + '/init.mp4'] = c.init; for (let n = 7; n < 17; n++) routes[CDN + 'f' + i + '/seg_' + n + '.mp4'] = c.seg; });
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const { s } = helper(routes, (href) => (/seg_14\.mp4$/.test(href) ? held : null));
+  const feeds = [0, 1, 2, 3].map((i) => ({ init: CDN + 'f' + i + '/init.mp4', media: CDN + 'f' + i + '/seg_$Number$.mp4', startNumber: 7, count: 10 }));
+  assert.equal((await call(s, 'POST', '/stitch/g6', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds }))).status, 201);
+  const answered = new Promise((resolve) => {
+    const req = new EventEmitter();
+    Object.assign(req, { url: '/stitch/g6/7.m4s', method: 'GET' });
+    const res = Object.assign(new EventEmitter(), { writeHead() {}, end: resolve });
+    s.handle(req, res);
+    setImmediate(() => { req.emit('end'); res.emit('close'); });   // the player hangs up while it is fetched
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  release();
+  await answered;
+  const got = JSON.parse((await call(s, 'GET', '/stitch/g6/stats')).body);
+  assert.deepEqual([got.segments, got.waited], [0, 0]);
+});
+
+test('a grid the page gave up on while it was prepared is not kept (it would push out the one that plays)', async () => {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const { s } = helper(cdnRoutes(), (href) => (/seg_7\.mp4$/.test(href) ? held : null));
+  const answered = new Promise((resolve) => {
+    const req = new EventEmitter();
+    Object.assign(req, { url: '/stitch/g4', method: 'POST' });
+    const res = Object.assign(new EventEmitter(), { writeHead() {}, end: resolve });
+    s.handle(req, res);
+    setImmediate(() => {
+      req.emit('data', Buffer.from(JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds: feedsOf([0, 1, 2, 3]) })));
+      req.emit('end');
+      setImmediate(() => res.emit('close'));   // the preparation's deadline aborted the request
+    });
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  release();
+  await Promise.race([answered, new Promise((r) => setTimeout(r, 300))]);
+  assert.equal((await call(s, 'GET', '/stitch/g4/init.mp4')).status, 404);
+});
+
+test('a third grid makes room by dropping the one used longest ago, not the one that plays', async () => {
+  const { s } = helper(cdnRoutes());
+  const make = async (id) => assert.equal((await call(s, 'POST', '/stitch/' + id, JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds: feedsOf([0, 1, 2, 3]) }))).status, 201);
+  const pause = () => new Promise((r) => setTimeout(r, 20));
+  await make('playing'); await pause();
+  await make('left'); await pause();
+  assert.equal((await call(s, 'GET', '/stitch/playing/0.m4s')).status, 200);   // the player goes on with the first
+  await pause();
+  await make('next');
+  assert.equal((await call(s, 'GET', '/stitch/playing/init.mp4')).status, 200, 'the playing grid was dropped');
+  assert.equal((await call(s, 'GET', '/stitch/left/init.mp4')).status, 404);
+});
+
+test('a grid nobody asks for in two minutes gives its segments back; asked again, it builds them anew', async () => {
+  let now = Date.now(), tick = null;
+  const clock = class extends Date { static now() { return now; } };
+  const { s, requested } = helper(cdnRoutes(), null, { Date: clock, setInterval: (fn) => { tick = fn; return 1; }, clearInterval: () => { tick = null; } });
+  assert.equal((await call(s, 'POST', '/stitch/g3', JSON.stringify({ kind: 'hevc', layout: 'grid2x2', feeds: feedsOf([0, 1, 2, 3]) }))).status, 201);
+  const fetched = () => requested.filter((r) => /seg_7\.mp4$/.test(r.href)).length;
+  const before = fetched();
+  assert.equal((await call(s, 'GET', '/stitch/g3/0.m4s')).status, 200);
+  assert.equal(fetched(), before, 'kept: from memory');
+  now += 3 * 60000;
+  assert.ok(tick, 'a sweep is scheduled while segments are kept');
+  tick();
+  assert.equal((await call(s, 'GET', '/stitch/g3/0.m4s')).status, 200);
+  assert.ok(fetched() > before, 'built anew after it gave its memory back');
+  assert.ok(tick, 'kept again, so checked again: a second pause gives it back too');
 });
 
 test('the helper refuses grids it cannot build, and rearranging one it does not have', async () => {
@@ -418,4 +544,19 @@ test('a regrid onto feeds of which any is shorter than the running grid is refus
   const at = seg.indexOf(Buffer.from('trun')), unsized = Buffer.from(seg);
   unsized.writeUInt32BE(seg.readUInt32BE(at + 4) & ~0x200, at + 4);
   assert.throws(() => st.fragment(unsized), /implausible trun sample count/);
+});
+
+test('a grid segment is exactly the bytes it was before it was built in one buffer (every chunk in its place)', () => {
+  // Hashes of what the helper made on 2026-12-05 before it stopped joining chunks four times (Sonnet review: no other
+  // test notices a chunk written in the wrong place, which only shows as a broken picture on the TV).
+  const crypto = require('node:crypto');
+  const c = [0, 1, 2, 3].map((i) => clip('hevc' + i));
+  for (const [name, layout, order, want] of [
+    ['grid2x2', 'grid2x2', [0, 1, 2, 3], '38c0c5693c90b7d79fb09863ec34a63cecd91f38e4ec9162b3f7360c6f23c3a9'],
+    ['row of four', { feeds: 4, cols: 4, rows: 1, cells: [[0, 0], [1, 0], [2, 0], [3, 0]] }, [3, 2, 1, 0], '34cd1749e47768cd89cf6d10705872f93b97bfd73194c45ad174b40c817fa265'],
+    ['with an empty cell', { feeds: 4, cols: 2, rows: 3, cells: [[0, 0], [1, 0], [2, 0], [3, 0], null, [0, 0]] }, [0, 1, 2, 3], '6431e869f21695883a160513e4ab8e126b891829f8c13e0359b2a9310bf16df5']]) {
+    const g = hv.prepare(order.map((i) => c[i].init), order.map((i) => c[i].seg), layout, 50);
+    const out = hv.gridSegment(order.map((i) => c[i].seg), g.cfg);
+    assert.equal(crypto.createHash('sha256').update(out).digest('hex'), want, name);
+  }
 });

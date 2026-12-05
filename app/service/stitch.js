@@ -15,6 +15,8 @@ function fourcc(b, o) { return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o
  */
 function alloc(n) { return typeof Buffer !== 'undefined' ? (Buffer.alloc ? Buffer.alloc(n) : new Buffer(n).fill(0)) : new Uint8Array(n); }
 function put(dst, src, at) { Uint8Array.prototype.set.call(dst, src, at || 0); }
+/** Bytes left as they are, for a buffer every byte of which is written next: zero-filling it first is a wasted pass. */
+function allocRaw(n) { return typeof Buffer !== 'undefined' ? (Buffer.allocUnsafe ? Buffer.allocUnsafe(n) : new Buffer(n)) : new Uint8Array(n); }
 function concat(list) {
   var n = 0, i; for (i = 0; i < list.length; i++) n += list[i].length;
   var out = alloc(n), p = 0;
@@ -188,7 +190,12 @@ function fullBox(type, version, flags, payload) {
   return box(type, concat([head, payload]));
 }
 
-function buildSegment(A, sizes, subs, mdatData) {
+/**
+ * The media segment: A's styp and moof (sample table, encryption info) for samples of `sizes`, then an mdat of `samples`
+ * (each a list of byte chunks, in order). Written into one buffer, the chunks copied once: joining them per frame, per
+ * segment, into the mdat box and into the segment copied a 4K grid's ~9 MB four times (Sonnet review 2026-12-05).
+ */
+function buildSegment(A, sizes, subs, samples) {
   var seg = A.seg, count = sizes.length, i, k, encrypted = !!A.get('senc');
   var trunP = alloc(8 + count * 16);
   w32(trunP, 0, count); // data offset patched below
@@ -231,7 +238,18 @@ function buildSegment(A, sizes, subs, mdatData) {
     w32(moof, saioBox.e - 4, sencAt + 16);    // offset of the first sample's aux info from moof's start
   }
   var styp = A.top.filter(function (b) { return b.type === 'styp'; }).map(function (b) { return seg.slice(b.s, b.e); });
-  return concat(styp.concat([moof, box('mdat', mdatData)]));
+  var mdatSize = 8, head = 0, p = 0;
+  for (i = 0; i < count; i++) mdatSize += sizes[i];
+  styp.forEach(function (b) { head += b.length; });
+  var out = allocRaw(head + moof.length + mdatSize);
+  styp.forEach(function (b) { put(out, b, p); p += b.length; });
+  put(out, moof, p); p += moof.length;
+  w32(out, p, mdatSize);
+  for (k = 0; k < 4; k++) out[p + 4 + k] = 'mdat'.charCodeAt(k);
+  p += 8;
+  samples.forEach(function (chunks) { chunks.forEach(function (c) { put(out, c, p); p += c.length; }); });
+  if (p !== out.length) throw new Error('segment sizes do not add up');   // every byte written (allocRaw)
+  return out;
 }
 
 module.exports = { fragment: fragment,

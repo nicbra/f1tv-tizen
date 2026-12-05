@@ -75,6 +75,7 @@ test('player_tm: the IV defaults to the media sequence number, and times unwrap 
 function helper(routes) {
   const requested = [];
   const lib = {
+    Agent: function Agent() {},   // as Node's: the helper keeps its connections in one
     get(opts, cb) {
       requested.push({ href: opts.href, ua: opts.headers && opts.headers['User-Agent'] });
       const body = typeof routes[opts.href] === 'function' ? routes[opts.href]() : routes[opts.href];
@@ -88,7 +89,7 @@ function helper(routes) {
   };
   const modules = { http: lib, https: lib, url, './stitch': st, './stitch-hevc': hv, './tm-ts': tm };
   const module = { exports: {} };
-  const context = vm.createContext({ require: (name) => modules[name], module, Buffer, Uint8Array, console, Date, setTimeout, clearTimeout });
+  const context = vm.createContext({ require: (name) => modules[name], module, Buffer, Uint8Array, console, Date, setTimeout, clearTimeout, setInterval, clearInterval });
   vm.runInContext(readFileSync(path.join(__dirname, '../app/service/service.js'), 'utf8'), context);
   return { s: context, requested };
 }
@@ -97,7 +98,7 @@ function call(s, method, p, body) {
   return new Promise((resolve) => {
     const req = new EventEmitter();
     Object.assign(req, { url: p, method });
-    const res = { writeHead(status) { this.status = status; }, end(b) { resolve({ status: this.status, body: b }); } };
+    const res = Object.assign(new EventEmitter(), { writeHead(status) { this.status = status; }, end(b) { resolve({ status: this.status, body: b }); } });
     s.handle(req, res);
     setImmediate(() => { if (body != null) req.emit('data', Buffer.from(body)); req.emit('end'); });
   });

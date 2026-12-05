@@ -3,7 +3,8 @@
  * SignalR updates from connection time so delayed viewers see timing that matches the video.
  *
  * Messages in:  { cmd: 'load', path, token, live, start }  |  { cmd: 'query', id, t }  |  { cmd: 'stop' }
- * Messages out: { type: 'loaded', info } | { type: 'markers', markers } | { type: 'error', message } | { type: 'state', id, state }
+ * Messages out: { type: 'loaded', info } | { type: 'markers', markers } | { type: 'error', message, category, status } |
+ *   { type: 'diag', category, status, reconnect, since } | { type: 'state', id, state }
  */
 'use strict';
 
@@ -406,7 +407,7 @@ function start(m) {
     // Each kind by what it is: 'archive_unavailable' was every other error, which hid a Tizen 5.5 failure (2026-11-30).
     var category = err && err.category ? err.category : err && err.status ? 'http' : err instanceof SyntaxError ? 'parse'
       : err instanceof TypeError ? 'network' : 'other';
-    self.postMessage({ type: 'error', message: err.message, category: category });
+    self.postMessage({ type: 'error', message: err.message, category: category, status: category === 'http' ? err.status : null });
   });
 }
 
@@ -434,13 +435,13 @@ function startLive(m) {
  * A live-feed incident for the diagnostics upload: the first cause is kept until the feed is back (reported as
  * reconnected) or given up (failed, when the job is replaced while still down).
  */
-function trouble(j, category) {
-  if (!j.incident) j.incident = { category: category, since: Date.now() };
+function trouble(j, category, status) {
+  if (!j.incident) j.incident = { category: category, status: category === 'http' ? status : null, since: Date.now() };
 }
 
 function recovered(j) {
   if (!j.incident) return;
-  self.postMessage({ type: 'diag', category: j.incident.category, reconnect: 'reconnected', since: j.incident.since });
+  self.postMessage({ type: 'diag', category: j.incident.category, status: j.incident.status, reconnect: 'reconnected', since: j.incident.since });
   j.incident = null;
 }
 
@@ -451,7 +452,7 @@ function recovered(j) {
 function gaveUp(j) {
   if (!j.incident) return;
   if (Date.now() - j.incident.since >= 60000) {
-    self.postMessage({ type: 'diag', category: j.incident.category, reconnect: 'failed', since: j.incident.since });
+    self.postMessage({ type: 'diag', category: j.incident.category, status: j.incident.status, reconnect: 'failed', since: j.incident.since });
   }
   j.incident = null;
 }
@@ -461,7 +462,7 @@ function connect(j) {
   fetch(LIVE + '/negotiate?negotiateVersion=1', { method: 'POST', credentials: 'include' })
     .then(function (r) {
       // A refused negotiation is the server's answer, not the network's.
-      if (!r.ok) { var e = new Error('negotiate: HTTP ' + r.status); e.category = 'http'; throw e; }
+      if (!r.ok) { var e = new Error('negotiate: HTTP ' + r.status); e.category = 'http'; e.status = r.status; throw e; }
       return r.text();
     })
     .then(function (text) {
@@ -529,7 +530,7 @@ function connect(j) {
         if (job === j && !j.stopped) { trouble(j, 'disconnected'); setTimeout(function () { connect(j); }, 5000); }
       };
     })
-    .catch(function (e) { trouble(j, (e && e.category) || 'network'); setTimeout(function () { connect(j); }, 10000); });
+    .catch(function (e) { trouble(j, (e && e.category) || 'network', e && e.status); setTimeout(function () { connect(j); }, 10000); });
 }
 
 self.onmessage = function (e) {

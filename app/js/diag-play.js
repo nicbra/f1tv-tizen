@@ -6,12 +6,13 @@
  *   one row (playback.attempt_outcome) also says what F1 offered the account and whether multiview was possible.
  * - Each engine load inside it is a trial (playback.engine_attempt): the first, retries and fallbacks, with the engine,
  *   the path, how long until the picture moved, or the error. Feed switches only send a row when they fail.
- * - When a played attempt ends, playback.summary: watch time (bucketed), buffering and feed-switch counts and times.
+ * - When a played attempt ends, playback.summary: watch time (bucketed), buffering and feed-switch counts and times, and
+ *   for a multiview the helper stitched, how it kept up (gridFields).
  *
  * app.js tells it what happens through a handful of calls; nothing here touches playback. Off while diagnostics are off.
  */
 var DiagPlay = (function () {
-  var PROGRESS_S = 0.5, BUFFER_MS = 500, EXTRA_MS = 30000;
+  var PROGRESS_S = 0.5, BUFFER_MS = 500, EXTRA_MS = 30000, GRID_MS = 20000;
   var attempt = null, trial = null, seq = 0;
 
   function up() { return typeof DiagUpload !== 'undefined' && DiagUpload.enabled(); }
@@ -99,6 +100,42 @@ var DiagPlay = (function () {
     send('playback.attempt_outcome', f, outcome === 'failed' ? 'error' : 'info', a.id);
   }
 
+  /**
+   * The helper's counts for the attempt's grid, asked every GRID_MS while it plays: the summary is sent when the app
+   * closes too, with no time to ask then (its last 20 s are missing).
+   */
+  function askGrid(a, t) {
+    a.gridAt = t;
+    if (typeof StreamProxy === 'undefined' || !StreamProxy.gridStats) return;
+    var id = a.grid;
+    StreamProxy.gridStats(id).then(function (s) { if (attempt === a && a.grid === id && s) a.gridStats = s; }, function () {});
+  }
+
+  /**
+   * Two grids' counts as one: counts add up, the longest is the longer, the medians are those of the grid that gave the
+   * player more segments. Either may be null.
+   */
+  function mergeGrid(a, b) {
+    if (!a || !b) return a || b || null;
+    var m = {}, more = (b.segments || 0) >= (a.segments || 0) ? b : a;
+    ['segments', 'waited', 'unused'].forEach(function (k) { m[k] = (a[k] || 0) + (b[k] || 0); });
+    ['waitMaxMs', 'fetchMaxMs', 'stitchMaxMs'].forEach(function (k) { m[k] = a[k] == null ? b[k] : b[k] == null ? a[k] : Math.max(a[k], b[k]); });
+    ['fetchP50Ms', 'stitchP50Ms'].forEach(function (k) { m[k] = more[k] != null ? more[k] : (more === a ? b : a)[k]; });
+    return m;
+  }
+
+  /** The summary's grid fields from the helper's counts (service.js gridStats); none that aren't whole numbers. */
+  function gridFields(s) {
+    var f = {}, keys = { segments: 'grid_segments', waited: 'grid_waited_count', waitMaxMs: 'grid_wait_max_ms', fetchP50Ms: 'grid_fetch_p50_ms',
+      fetchMaxMs: 'grid_fetch_max_ms', stitchP50Ms: 'grid_stitch_p50_ms', stitchMaxMs: 'grid_stitch_max_ms', unused: 'grid_unused_count' };
+    Object.keys(keys).forEach(function (k) {
+      var v = s && s[k];
+      if (typeof v !== 'number' || v < 0 || v !== Math.floor(v)) return;
+      f[keys[k]] = /_ms$/.test(keys[k]) ? Math.min(600000, v) : Math.min(1000000, v);
+    });
+    return f;
+  }
+
   /** The end of a played attempt: its summary, with the runtime failure that ended it, if one did. */
   function summarize() {
     var a = attempt;
@@ -110,6 +147,8 @@ var DiagPlay = (function () {
       buffering_total_ms: Math.min(604800000, Math.round(a.bufferMs)), stream_switch_count: Math.min(1000000, a.switches),
       stream_switch_total_ms: Math.min(604800000, Math.round(a.switchMs)) };
     if (a.switches) f.stream_switch_max_ms = ms(a.switchMax);
+    var counts = a.grid ? mergeGrid(a.gridPast, a.gridStats) : null;
+    if (counts) { var g = gridFields(counts); Object.keys(g).forEach(function (k) { f[k] = g[k]; }); }
     send('playback.summary', withCodes(f, a.runtimeError), a.runtimeError ? 'warn' : 'info', a.id);
   }
 
@@ -151,7 +190,8 @@ var DiagPlay = (function () {
         finish();
         a = attempt = { id: DiagUpload.attemptId(), at: now(), layout: want, content: o.content || 'unknown', tier: o.tier || 'unknown',
           feeds: o.feeds || 0, fallbacks: 0, offer: null, outcome: null, watchMs: 0, buffers: 0, bufferMs: 0, switches: 0, switchMs: 0,
-          switchMax: 0, switching: null, bufferSince: 0, playingLayout: null, runtimeError: null };
+          switchMax: 0, switching: null, bufferSince: 0, playingLayout: null, runtimeError: null, grid: null, gridAt: 0, gridStats: null,
+          gridPast: null };
       }
       if (!a.id) { attempt = trial = null; return null; }
       trial = { n: ++seq, attempt: a, phase: phase, at: now(), engineAt: 0, base: null, last: null, engine: null, path: null,
@@ -187,6 +227,13 @@ var DiagPlay = (function () {
       t.path = pathOf(stream, t.engine);
       t.base = t.last = position || 0;
       t.attempt.playingLayout = stream && stream.grid ? stream.grid.layout : 'off';
+      // A multiview the helper stitches (not the H.264 one, which the TV decodes itself): its id for gridFields.
+      var grid = stream && stream.grid && stream.grid.id && stream.grid.engine !== 'h264' ? stream.grid.id : null;
+      // Another grid in the same attempt (a feed switch, a recovery): what the last one said is kept (gridFields).
+      if (grid !== t.attempt.grid) {
+        t.attempt.gridPast = mergeGrid(t.attempt.gridPast, t.attempt.gridStats);
+        t.attempt.grid = grid; t.attempt.gridStats = null; t.attempt.gridAt = 0;
+      }
       // An H.264 multiview plays once its small feeds show too (supplementary), not with the big feed alone.
       t.extra = !!(stream && stream.grid && stream.grid.engine === 'h264');
       // Switched while paused: no picture moves until the viewer plays, so the switch ends with the load.
@@ -231,6 +278,7 @@ var DiagPlay = (function () {
       var a = attempt;
       if (!a) return;
       if (a.outcome === 'playing' && !paused && !hidden && !a.bufferSince) a.watchMs += dt;
+      if (a.outcome === 'playing' && a.grid && (!a.gridAt || t - a.gridAt >= GRID_MS)) askGrid(a, t);
       if (paused && a.bufferSince) a.bufferSince = 0;   // a pause is no buffering
       var tr = trial;
       if (!tr || tr.base == null) return;

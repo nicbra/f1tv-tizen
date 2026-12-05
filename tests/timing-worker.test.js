@@ -833,8 +833,9 @@ test('the real-time feed is joined when its session path differs only in slashes
 
 // ---------- the real-time feed on a fake clock (from the third review) ----------
 
-// The worker on a fake clock with real timers semantics, a fake negotiate and a socket the test drives.
-function liveWorker() {
+// The worker on a fake clock with real timers semantics, a fake negotiate (negotiate(): its HTTP status) and a socket
+// the test drives.
+function liveWorker({ negotiate = () => 200 } = {}) {
   let now = Date.parse('2026-10-25T14:00:00Z'), seq = 0;
   const timers = [], sockets = [], messages = [];
   const add = (fn, ms, every) => { const t = { id: ++seq, fn, at: now + ms, every: every ? ms : 0 }; timers.push(t); return t.id; };
@@ -847,7 +848,10 @@ function liveWorker() {
   const self = { postMessage: (m) => messages.push(JSON.parse(JSON.stringify(m))) };
   const context = vm.createContext({
     self, WebSocket,
-    fetch: async (url) => ({ ok: true, status: /negotiate/.test(url) ? 200 : 404, text: async () => JSON.stringify({ connectionToken: 'c' }) }),
+    fetch: async (url) => {
+      const status = /negotiate/.test(url) ? negotiate() : 404;
+      return { ok: status === 200, status, text: async () => JSON.stringify({ connectionToken: 'c' }) };
+    },
     Date: class extends Date { static now() { return now; } },
     setTimeout: (fn, ms) => add(fn, ms, false), clearTimeout: clear, setInterval: (fn, ms) => add(fn, ms, true), clearInterval: clear
   });
@@ -1003,5 +1007,23 @@ test('a replay archive without heartbeats or clock is "archive_unavailable"; oth
   assert.equal((await missing.loaded()).type, 'loaded');
   const refused = harness(base(), { SessionInfo: 403, Heartbeat: 403, DriverList: 403 });
   refused.load();
-  assert.equal((await refused.loaded()).category, 'http');
+  const why = await refused.loaded();
+  assert.equal(why.category, 'http');
+  assert.equal(why.status, 403, 'the diagnostics say what F1 refused with');
+  const broken = harness(base(), { SessionInfo: 500 });
+  broken.load();
+  assert.equal((await broken.loaded()).status, 500);
+  assert.equal(none.status, null, 'no status where no server refused');
+});
+
+test('a live feed F1 refused for a while says with which HTTP status once it is back', async () => {
+  const answers = [403, 403];
+  const w = liveWorker({ negotiate: () => answers.shift() || 200 });
+  w.self.onmessage({ data: { cmd: 'load', path: '2026/x/', token: 't', live: true } });
+  await w.advance(25000);
+  const ws = w.sockets[0];
+  ws.onopen(); ws.onmessage({ data: '{}' + RS });
+  ws.onmessage({ data: frame({ type: 3, invocationId: '1', result: { SessionInfo: { Path: '2026/x/', Type: 'Practice' } } }) });
+  await w.settle();
+  assert.deepEqual(w.messages.filter((m) => m.type === 'diag').map((m) => [m.category, m.status, m.reconnect]), [['http', 403, 'reconnected']]);
 });

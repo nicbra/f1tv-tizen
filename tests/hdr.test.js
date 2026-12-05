@@ -244,19 +244,29 @@ test('live HDR 5.1 is optional: another clock, another key, none asked or none o
 });
 
 // Live multiview: the same 5.1 as a single live feed, from the sound feed's master, beside the helper's grid.
-function liveGrid51({mpdText=liveAudioMpd(),soundMaster=liveMaster51,otherMaster=master,a51=livePlaylist(311353547).replace('init.mp4','a51init.mp4').replaceAll('seg_','a51_')}={},langs,audio=0){
- const notes=[],posts=[];
- const ctx=vm.createContext({CmafDash,URL,Uint8Array,AbortController,setTimeout,clearTimeout,Date,navigator:{userAgent:'test'},Diag:{note:(k,d)=>notes.push([k,d])},
+// hangHelper: the helper never answers the grid POST (only an abort ends it), and the preparation's deadline comes at once.
+function liveGrid51({mpdText=liveAudioMpd(),soundMaster=liveMaster51,otherMaster=master,a51=livePlaylist(311353547).replace('init.mp4','a51init.mp4').replaceAll('seg_','a51_'),hangHelper=false}={},langs,audio=0){
+ const notes=[],posts=[],signals=[];
+ const ctx=vm.createContext({CmafDash,URL,Uint8Array,AbortController,setTimeout:hangHelper?(fn,ms)=>setTimeout(fn,ms>=12000?20:ms):setTimeout,clearTimeout,Date,navigator:{userAgent:'test'},Diag:{note:(k,d)=>notes.push([k,d])},
   MultiviewLayouts:{layouts:{duo:{feeds:[2160,1080]}}},btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),fetch:async (url,opts={})=>{
-  if(/\/stitch\//.test(url)){posts.push(JSON.parse(opts.body));return {ok:true,status:201,url,text:async()=>JSON.stringify({width:3840,height:3264,codecs:'hev1.2.4.L153.B0'})};}
+  if(/\/stitch\//.test(url)){posts.push(JSON.parse(opts.body));signals.push(opts.signal);
+   if(hangHelper)return new Promise((res,rej)=>{if(opts.signal)opts.signal.addEventListener('abort',()=>rej(new Error('aborted')));});
+   return {ok:true,status:201,url,text:async()=>JSON.stringify({width:3840,height:3264,codecs:'hev1.2.4.L153.B0'})};}
   const body=url.endsWith('sound/master.m3u8')?soundMaster:url.endsWith('master.m3u8')?otherMaster:url.endsWith('.mpd')?mpdText:url.includes('eng51.m3u8')?a51:url.includes('.m3u8')?livePlaylist(311353547):url.includes('a51init.mp4')?init51:url.includes('a51_')?frag51:url.includes('init.mp4')?init:frag;
   return {ok:true,url,text:async()=>body,arrayBuffer:async()=>Uint8Array.from(body).buffer};}});
  vm.runInContext(fs.readFileSync('app/js/hdr.js','utf8'),ctx);
  const sound={url:'https://video.formula1.com/live/sound/master.m3u8',widevineManifestUrl:'https://video.formula1.com/livesdr/index.mpd'};
  const other={url:'https://video.formula1.com/live/obc/master.m3u8',widevineManifestUrl:'https://video.formula1.com/livesdr2/index.mpd'};
  const streams=audio?[other,sound]:[sound,other];
- return ctx.HdrStream.liveGrid(streams,'duo',{id:'mv1',langs:langs||{audio:'eng',text:''},audio}).then(r=>Object.assign(r,{notes,posts}));
+ const done=ctx.HdrStream.liveGrid(streams,'duo',{id:'mv1',langs:langs||{audio:'eng',text:''},audio});
+ return hangHelper?done.then(()=>({failed:false,signals}),e=>({failed:e,signals})):done.then(r=>Object.assign(r,{notes,posts}));
 }
+test('a live multiview preparation that gives up also cancels its request to the helper, which then stops building',async()=>{
+ const r=await liveGrid51({hangHelper:true});
+ assert.ok(r.failed,'it gave up');
+ assert.equal(r.signals.length,1);
+ assert.ok(r.signals[0]&&r.signals[0].aborted,'the helper never hears that nobody waits for the grid');
+});
 test('live multiview 5.1: the sound feed\'s AC-3 after the grid, on the official audio clock and the grid\'s key',async()=>{
  for(const audio of [0,1]){
   const r=await liveGrid51({},undefined,audio);

@@ -338,6 +338,145 @@ test('page/service version mismatch requests a service restart before ensure suc
   assert.deepEqual(calls, ['http://127.0.0.1:18765/ping', 'http://127.0.0.1:18765/launcher/restart?version=1.2.0']);
 });
 
+/**
+ * proxy.js with a fake helper: `helper.from` is the install the running one started from (null: none runs), launches
+ * start one from `install`. Records the requests and launches.
+ */
+function proxyWith({ launcher, from, install = '1.2.0', exiting = true }) {
+  const helper = { from, calls: [], launches: 0 };
+  const answer = (body) => ({ ok: true, json: async () => body });
+  const fetch = async (u, init) => {
+    helper.calls.push((init && init.method === 'POST' ? 'POST ' : '') + u.replace('http://127.0.0.1:18765', ''));
+    if (helper.from === null) throw new TypeError('Failed to fetch');
+    if (u.endsWith('/helper/exit')) { if (exiting) setTimeout(() => { helper.from = null; }, 50); return answer({ exiting }); }
+    return answer(Object.assign({ ok: true, version: '1.2.0' }, helper.from === 'older' ? {} : { package: helper.from }));
+  };
+  const tizen = { ApplicationControl: function () {}, application: {
+    getCurrentApplication: () => ({ appInfo: { packageId: 'F1TVtizen1' } }),
+    launchAppControl: (c, id, ok) => { helper.launches++; helper.from = install; ok(); },
+    getAppsContext: (ok) => ok([]) } };
+  const ctx = { Launcher: launcher, fetch, tizen, setTimeout, clearTimeout };
+  vm.runInNewContext(read('app/js/proxy.js'), ctx);
+  return { P: ctx.StreamProxy, helper };
+}
+
+test('a helper running from another install of the app is asked once to end, and this install\'s is started', async () => {
+  // A copy that outlived a reinstall (one without `package` predates the field), then the same check again.
+  for (const from of ['1.1.0', 'older']) {
+    const { P, helper } = proxyWith({ launcher: { version: '1.2.0', package: '1.2.0' }, from });
+    assert.equal(await P.ensure(), true);
+    assert.equal(helper.calls.filter((c) => c === 'POST /helper/exit').length, 1, from);
+    assert.equal(helper.launches, 1, 'this install\'s helper started');
+    assert.equal(helper.from, '1.2.0');
+  }
+  // Once a run: a helper that won't end (it can't tell it is ours) is used as it is, and not asked again.
+  const stays = proxyWith({ launcher: { version: '1.2.0', package: '1.2.0' }, from: '1.1.0', exiting: false });
+  assert.equal(await stays.P.ensure(), true);
+  assert.equal(await stays.P.ensure(), true);
+  assert.equal(stays.helper.calls.filter((c) => c === 'POST /helper/exit').length, 1);
+  assert.equal(stays.helper.launches, 0);
+});
+
+test('the same install, or a page whose shell doesn\'t know its install, asks no helper to end', async () => {
+  for (const [launcher, from] of [[{ version: '1.2.0', package: '1.2.0' }, '1.2.0'], [{ version: '1.2.0' }, 'older'], [{ version: '1.2.0' }, '1.1.0']]) {
+    const { P, helper } = proxyWith({ launcher, from });
+    assert.equal(await P.ensure(), true);
+    assert.ok(!helper.calls.includes('POST /helper/exit'), JSON.stringify(launcher) + ' ' + from);
+    assert.equal(helper.launches, 0);
+  }
+});
+
+/**
+ * proxy.js on a virtual clock. helper(u, init) answers each request: a value, a promise, or a delay { after, then }.
+ * Returns the module, the requests it made and advance(ms), which runs the timers due meanwhile.
+ */
+function proxyOnClock(launcher, helper) {
+  let now = 0, seq = 0;
+  const timers = [], calls = [], state = { launches: 0 };
+  const setTimeoutV = (fn, ms) => { const t = { id: ++seq, at: now + (ms || 0), fn }; timers.push(t); return t.id; };
+  const clearTimeoutV = (id) => { const i = timers.findIndex((x) => x.id === id); if (i >= 0) timers.splice(i, 1); };
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const fetch = (u, init) => {
+    const path = u.replace('http://127.0.0.1:18765', '');
+    calls.push({ at: now, call: (init && init.method === 'POST' ? 'POST ' : '') + path });
+    const a = helper(path, state, now);
+    if (a && a.after != null) return new Promise((resolve, reject) => setTimeoutV(() => (a.then instanceof Error ? reject(a.then) : resolve(a.then)), a.after));
+    return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
+  };
+  const json = (body) => ({ ok: true, json: async () => body });
+  const tizen = { ApplicationControl: function () {}, application: {
+    getCurrentApplication: () => ({ appInfo: { packageId: 'F1TVtizen1' } }),
+    launchAppControl: (c, id, ok) => { state.launches++; state.launchedAt = now; ok(); },
+    getAppsContext: (ok) => ok([{ appId: 'F1TVtizen1.Helper' }]) } };
+  const ctx = { Launcher: launcher, fetch, tizen, setTimeout: setTimeoutV, clearTimeout: clearTimeoutV, Date: class extends Date { static now() { return now; } } };
+  vm.runInNewContext(read('app/js/proxy.js'), ctx);
+  async function advance(ms) {
+    const end = now + ms;
+    for (;;) {
+      await settle();
+      const due = timers.filter((x) => x.at <= end).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!due) break;
+      now = Math.max(now, due.at);
+      timers.splice(timers.indexOf(due), 1);
+      due.fn();
+    }
+    now = end;
+    await settle();
+  }
+  return { P: ctx.StreamProxy, calls, state, advance, json };
+}
+
+test('a first ping that answers too late never ends a helper the app went on to use', async () => {
+  const launcher = { version: '1.2.0', package: '1.2.0' };
+  const answer = (body) => ({ ok: true, json: async () => body });
+  // The first /ping hangs past its time and then answers as a helper from another install; later ones are this install's.
+  let pings = 0;
+  const t = proxyOnClock(launcher, (path) => {
+    if (path === '/ping') return ++pings === 1 ? { after: 9000, then: answer({ ok: true, version: '1.2.0', package: '1.1.0' }) } : answer({ ok: true, version: '1.2.0', package: '1.2.0' });
+    if (path === '/helper/exit') return answer({ exiting: true });
+    return new TypeError('Failed to fetch');
+  });
+  let done = null;
+  t.P.ensure().then((v) => { done = v; }, (e) => { done = e; });
+  await t.advance(30000);
+  assert.equal(done, true);
+  assert.ok(!t.calls.some((c) => c.call === 'POST /helper/exit'), 'ended the helper in use: ' + JSON.stringify(t.calls));
+});
+
+test('only the first ping of a run may retire a helper: one found later (after a launch) is used as it is', async () => {
+  const launcher = { version: '1.2.0', package: '1.2.0' };
+  const answer = (body) => ({ ok: true, json: async () => body });
+  // Nothing answers at first; after the launch, a helper from another install answers (a copy that took the port).
+  const t = proxyOnClock(launcher, (path, state) => {
+    if (path === '/ping') return state.launches ? answer({ ok: true, version: '1.2.0', package: '1.1.0' }) : new TypeError('Failed to fetch');
+    if (path === '/helper/exit') return answer({ exiting: true });
+    return new TypeError('Failed to fetch');
+  });
+  let done = null;
+  t.P.ensure().then((v) => { done = v; });
+  await t.advance(30000);
+  assert.equal(done, true);
+  t.P.ensure();
+  await t.advance(30000);
+  assert.ok(!t.calls.some((c) => c.call === 'POST /helper/exit'), 'a later ensure ended the helper in use');
+});
+
+test('a first ping that hangs leaves the launch its usual time (a retire check costs nothing when there is no helper)', async () => {
+  const launcher = { version: '1.2.0', package: '1.2.0' };
+  const answer = (body) => ({ ok: true, json: async () => body });
+  // The first /ping never answers; the launched helper answers 10 s after its launch.
+  let pings = 0;
+  const t = proxyOnClock(launcher, (path, state, now) => {
+    if (path !== '/ping') return new TypeError('Failed to fetch');
+    if (++pings === 1) return new Promise(() => {});
+    return state.launches && now - state.launchedAt >= 10000 ? answer({ ok: true, version: '1.2.0', package: '1.2.0' }) : new TypeError('Failed to fetch');
+  });
+  let done = null;
+  t.P.ensure().then((v) => { done = v; }, (e) => { done = e; });
+  await t.advance(25000);
+  assert.equal(done, true, 'gave up before the launched helper answered');
+});
+
 function bootShell(opts = {}) {
   // The XHR fake serves fixture files by path suffix, so the downloaded fixture stays version 1.1.0 throughout.
   const files = [
@@ -401,6 +540,7 @@ test('boot stays on file origin, verifies HTTP assets, injects scripts in order 
   assert.equal(b.ctx.location.href, 'file:///app/launcher/boot.html');
   assert.deepEqual(b.bases, ['http://127.0.0.1:18765/bundle/1.1.0/']);
   assert.deepEqual(b.scripts, ['http://127.0.0.1:18765/bundle/1.1.0/js/one.js', 'http://127.0.0.1:18765/bundle/1.1.0/js/two.js']);
+  assert.equal(b.ctx.Launcher.package, '1.0.0', 'the page knows its install (its built-in), whatever bundle runs');
   assert.ok(b.requests.some(([method, url]) => method === 'POST' && url.endsWith('/launcher/restart?version=1.1.0')));
   assert.equal(b.ctx.Launcher.worker('js/timing-worker.js').url, 'blob:worker');
   b.ctx.Launcher.ready(); b.ctx.Launcher.ready();
@@ -539,6 +679,39 @@ test('a port still held by a previous helper process is retried every 2 s for a 
   assert.equal(server.listens, 31);
   server.errorHandler(Object.assign(new Error('denied'), { code: 'EACCES' }));
   assert.ok(![...timers.values()].some((x) => x.ms === 2000), 'other errors are not retried');
+});
+
+test('a helper copy that never gets the port ends itself; where the TV can\'t say it is ours, it stays for a later start', (t) => {
+  const busy = Object.assign(new Error('in use'), { code: 'EADDRINUSE' });
+  const run = (id) => {
+    let exits = 0;
+    const tizen = { application: { getCurrentApplication: () => ({ appInfo: { id }, exit() { exits++; } }) } };
+    const shell = serviceShell(t, { tizen });
+    for (let i = 0; i < 31; i++) {
+      shell.server.errorHandler(busy);
+      const retry = [...shell.timers.entries()].find(([, x]) => x.ms === 2000);
+      if (retry) { shell.timers.delete(retry[0]); retry[1].fn(); }
+    }
+    return { exits: () => exits, shell };
+  };
+  // Our helper (a second start, a wrt:service copy): another has had the port for a minute, so this one ends.
+  assert.equal(run('F1TVtizen1.Helper').exits(), 1);
+  // Not ending a process the TV says is someone else's (a shared host): it stays, and listens again on a later start.
+  const shared = run('com.samsung.tv.lightweight-node-service');
+  assert.equal(shared.exits(), 0);
+  shared.shell.server.free = true;
+  shared.shell.module.exports.onRequest();
+  assert.equal(shared.shell.server.listens, 32);
+  // Other listen errors never end it.
+  let exits = 0;
+  const other = serviceShell(t, { tizen: { application: { getCurrentApplication: () => ({ appInfo: { id: 'F1TVtizen1.Helper' }, exit() { exits++; } }) } } });
+  other.server.errorHandler(Object.assign(new Error('denied'), { code: 'EACCES' }));
+  assert.equal(exits, 0);
+});
+
+test('/ping says which install the running helper started from', (t) => {
+  const { call } = serviceShell(t);
+  assert.equal(JSON.parse(call('/ping').body).package, '1.0.0');
 });
 
 test('the service listener runs the newest delegate, rolls back a throwing one, gives it the launcher API and checks at page starts', (t) => {
@@ -1173,6 +1346,23 @@ test('bundle downloader: forged releases are refused by the shell and the next o
   const offline = bundleRig(t, (u, limit, cb) => cb(Object.assign(Error('offline'))));
   assert.match(String(await runCheck(offline.updates)), /offline/);
   assert.equal(offline.reports.at(-1).ok, false); assert.equal(offline.svc.state.checkFailed, true);
+});
+
+test('bundle downloader: playback that starts while an archive downloads puts its install off until playback ends', async (t) => {
+  const f = fixture('1.1.0');
+  let rig = null, archives = 0;
+  rig = bundleRig(t, (u, limit, cb) => {
+    if (u.includes('api.github')) return cb(null, Buffer.from(JSON.stringify([release('1.1.0')])));
+    // The viewer starts a video while the first archive downloads.
+    if (!u.endsWith('.json') && !u.endsWith('.sig') && ++archives === 1) rig.svc.setPlayback(true);
+    cb(null, u.endsWith('.sig') ? Buffer.from(f.sig) : u.endsWith('.json') ? Buffer.from(f.raw) : f.archive);
+  });
+  await runCheck(rig.updates);
+  assert.deepEqual(rig.installs, [], 'installed while a video played');
+  assert.equal(rig.svc.bundleStatus().deferred, true);
+  rig.svc.setPlayback(false);
+  await runCheck(rig.updates);
+  assert.equal(rig.svc.bundleStatus().newest, '1.1.0');
 });
 
 test('bundle downloader: no archive during playback; notes dropped over an unverified connection', async (t) => {

@@ -38,6 +38,8 @@
   }
   window.Launcher = {
     version: '', shellLevel: config.SHELL_LEVEL, updates: !!build.updates, channel: build.channel || 'stable',
+    // This install (its built-in bundle's version): a helper still running from another one is asked to make way.
+    package: LauncherBuiltin.manifest.version,
     ready: function () {
       if (booted || failed || !selected) return;
       booted = true; clearTimeout(timer);

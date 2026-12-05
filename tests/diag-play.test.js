@@ -316,3 +316,56 @@ test('a failure says where it happened (kind, file, line, the helper\'s Node), n
   assert.deepEqual(site(t.events[0].fields), ['OTHER', 'type_error', 'app.js', 3, undefined]);
   assert.doesNotMatch(JSON.stringify(t.events), /x is undefined|opt\/usr/);
 });
+
+test('a multiview the helper stitched: the summary says how the helper kept up; the H.264 one and single feeds say nothing', async () => {
+  const run = async (stream, answer) => {
+    const t = load();
+    const asked = [];
+    t.context.StreamProxy = { gridStats: (id) => { asked.push(id); return Promise.resolve(answer); } };
+    const tr = t.P.request({ layout: stream.grid ? 'big3' : null, feeds: 4, content: 'replay', tier: 'premium' });
+    const h264 = stream.grid && stream.grid.engine === 'h264';
+    if (h264) t.P.supplementaryStart();
+    t.plays(tr, stream);
+    if (h264) t.P.supplementary('playing');   // its small feeds show: it plays
+    // Asked while it plays: the summary is also sent when the app closes, with no time to ask then.
+    t.wait(20000); t.P.tick(20.6, false, false);
+    await Promise.resolve(); await Promise.resolve();
+    t.P.leave();
+    return { asked, summary: t.events.filter((e) => e.name === 'playback.summary')[0].fields };
+  };
+  const helper = { segments: 120, waited: 9, waitMaxMs: 6100, fetchP50Ms: 2400, fetchMaxMs: 7900, stitchP50Ms: 190, stitchMaxMs: 850, unused: 0 };
+  let r = await run({ capsPath: 'avplay:grid', grid: { id: 'mv1', layout: 'big3' } }, helper);
+  assert.ok(r.asked.length && r.asked.every((id) => id === 'mv1'), String(r.asked));
+  assert.deepEqual(r.summary, { watch_duration_bucket: 'lt_1m', buffering_count: 0, buffering_total_ms: 0, stream_switch_count: 0,
+    stream_switch_total_ms: 0, grid_segments: 120, grid_waited_count: 9, grid_wait_max_ms: 6100, grid_fetch_p50_ms: 2400,
+    grid_fetch_max_ms: 7900, grid_stitch_p50_ms: 190, grid_stitch_max_ms: 850, grid_unused_count: 0 });
+  // A helper that can't say (an older one, a grid it dropped): no grid fields; only whole numbers from one that can.
+  r = await run({ capsPath: 'shaka:tmgrid', grid: { id: 'mv2', layout: 'big3' } }, null);
+  assert.ok(!Object.keys(r.summary).some((k) => /^grid_/.test(k)));
+  r = await run({ capsPath: 'shaka:tmgrid', grid: { id: 'mv3', layout: 'big3' } }, { segments: 3, waited: '1', fetchP50Ms: null, stitchP50Ms: 2.5 });
+  assert.deepEqual(Object.keys(r.summary).filter((k) => /^grid_/.test(k)), ['grid_segments']);
+  for (const stream of [{ capsPath: 'mvsoft:h264', grid: { id: 'mv4', layout: 'big3', engine: 'h264' } }, cenc]) {
+    r = await run(stream, helper);
+    assert.deepEqual(r.asked, []);
+    assert.ok(!Object.keys(r.summary).some((k) => /^grid_/.test(k)));
+  }
+});
+
+test('a multiview that changes grids in one attempt (a feed switch, a recovery) sums both grids\' counts', async () => {
+  const t = load();
+  const counts = { mv1: { segments: 100, waited: 4, waitMaxMs: 3000, fetchP50Ms: 2000, fetchMaxMs: 5000, stitchP50Ms: 200, stitchMaxMs: 900, unused: 2 },
+    mv2: { segments: 10, waited: 1, waitMaxMs: 7000, fetchP50Ms: 2500, fetchMaxMs: 4000, stitchP50Ms: 300, stitchMaxMs: 400, unused: 0 } };
+  t.context.StreamProxy = { gridStats: (id) => Promise.resolve(counts[id]) };
+  const settle = async () => { for (let i = 0; i < 3; i++) await Promise.resolve(); };
+  const tr = t.P.request({ layout: 'big3', feeds: 4, content: 'replay', tier: 'premium' });
+  t.plays(tr, { capsPath: 'shaka:tmgrid', grid: { id: 'mv1', layout: 'big3' } });
+  t.wait(20000); t.P.tick(20.6, false, false); await settle();
+  const sw = t.P.request({ layout: 'big3', switching: true, feeds: 4, content: 'replay', tier: 'premium' });
+  t.plays(sw, { capsPath: 'shaka:tmgrid', grid: { id: 'mv2', layout: 'big3' } }, 1000, 21);
+  t.wait(20000); t.P.tick(42.2, false, false); await settle();
+  t.P.leave();
+  const f = t.events.filter((e) => e.name === 'playback.summary')[0].fields;
+  assert.deepEqual([f.grid_segments, f.grid_waited_count, f.grid_unused_count, f.grid_wait_max_ms, f.grid_fetch_max_ms, f.grid_stitch_max_ms],
+    [110, 5, 2, 7000, 5000, 900]);
+  assert.deepEqual([f.grid_fetch_p50_ms, f.grid_stitch_p50_ms], [2000, 200], 'the medians of the grid that played most');
+});
