@@ -253,6 +253,18 @@ var Player = (function () {
         if (c.endTime > first.endTime) first.endTime = c.endTime;
         track.removeCue(c);
       });
+      // F1's live subtitles sometimes come twice, the second copy 0.5 s later (Pre-Qualifying Show, Abu Dhabi
+      // 2026-12-05: 13 of 1123 changes): the line twice, then the old and the new one together, on two lines far apart
+      // (user). The later copy of a line still showing goes; the first keeps its end (it would overlap the next line).
+      var byText = {};
+      list().forEach(function (c) {
+        var before = byText[c.text];
+        if (before && c.startTime > before.startTime && c.startTime - before.startTime < 1 && c.startTime < before.endTime) {
+          track.removeCue(c);
+          return;
+        }
+        byText[c.text] = c;
+      });
       var cues = list();
       cues.forEach(function (c, i) {
         if (!c.f1Cut && c.endTime - c.startTime >= 0.1) return;
@@ -350,11 +362,11 @@ var Player = (function () {
     function codecFamily(c) { return String(c || '').split('.')[0]; }
 
     /*
-     * The sound codec a feed switch keeps: the one playing. A change between Dolby Digital 5.1 (F1 LIVE, and TRACKER/DATA
-     * on its sound) and AAC stereo needs a new MediaSource on this TV (Shaka's 'reload'; 'smooth' showed the new feed,
-     * then stuck): ~3 s and another freeze from the segment start, where a switch keeping the codec takes 0.4-0.9 s
-     * (2026-11-24). So F1 LIVE after a stereo feed plays its stereo commentary; a video started on F1 LIVE plays 5.1 and
-     * keeps it on the feeds that carry it. The viewer's own sound choice (selectAudio) still takes the most channels.
+     * The sound codec playing, which a feed switch keeps between versions of the same channel count. A change between
+     * Dolby Digital 5.1 (F1 LIVE, and TRACKER/DATA on its sound) and AAC stereo needs a new MediaSource on this TV
+     * (Shaka's 'reload'; 'smooth' showed the new feed, then stuck): ~3 s and another freeze from the segment start, where
+     * a switch keeping the codec takes 0.4-0.9 s (2026-11-24). F1 LIVE after a stereo feed still plays its 5.1: the user
+     * chose 5.1 over the faster switch (2026-12-05; it kept stereo until the video started again before).
      */
     function keptCodec(player) { var a = activeTrack(player); return a ? a.audioCodec || null : null; }
 
@@ -364,16 +376,16 @@ var Player = (function () {
     /**
      * In a combined master, feed k's variant with sound `want` (its most channels up to SURROUND) at the height `h`
      * (else the nearest): selectAudioLanguage would pick any feed's variant with that language. `codec`: the sound
-     * codec playing, kept when the feed has it (see keptCodec).
+     * codec playing, kept among the feed's versions with that many channels (see keptCodec).
      */
     function comboPick(player, k, want, h, codec) {
       var mine = feedTracks(player, k), lang = mine.filter(function (t) { return sameLang(t.language, want); });
       var pool = lang.length ? lang : mine;
       if (!pool.length) return null;
-      var same = codec ? pool.filter(function (t) { return codecFamily(t.audioCodec) === codecFamily(codec); }) : [];
-      if (same.length) pool = same;
       var ch = Math.max.apply(Math, pool.map(function (t) { return Math.min(t.channelsCount || 2, SURROUND); }));
       pool = pool.filter(function (t) { return Math.min(t.channelsCount || 2, SURROUND) === ch; });
+      var same = codec ? pool.filter(function (t) { return codecFamily(t.audioCodec) === codecFamily(codec); }) : [];
+      if (same.length) pool = same;
       return pool.slice().sort(function (a, b) { return Math.abs((a.height || 0) - h) - Math.abs((b.height || 0) - h); })[0];
     }
 
@@ -1173,7 +1185,8 @@ var Player = (function () {
      * A preparation given up that answers later leaves AVPlay prepared: the next open closes it first (closeLeftover).
      */
     var PREPARE_MS = { grid: 20000, other: 30000 }, PREPARE_SILENT_MS = 8000;
-    var openGen = 0, stuck = null;
+    // drmGen: licence work of an open AVPlay left since (unload) must not report into whatever plays now (Shaka too).
+    var openGen = 0, stuck = null, drmGen = 0;
 
     function b64ToBytes(b64) {
       var bin = atob(b64), out = new Uint8Array(bin.length);
@@ -1190,7 +1203,7 @@ var Player = (function () {
     function onDrm(type, data) {
       if (!data) return;
       if (data.name === 'Challenge') {
-        var g = openGen, s = stream;
+        var g = openGen, s = stream, d = drmGen;
         if (!s) return;   // unloaded meanwhile
         fetch(s.licenseUrl, {
           method: 'POST',
@@ -1205,7 +1218,7 @@ var Player = (function () {
           }
           return res.arrayBuffer();
         }).then(function (lic) {
-          if (g !== openGen) return;   // a newer open has the player now
+          if (g !== openGen || d !== drmGen) return;   // a newer open has the player now, or AVPlay was left
           var param = data.session_id + 'PARAM_START_POSITION' + bytesToB64(lic) + 'PARAM_START_POSITION';
           // The TV refusing the licence it got is the TV's (app.js counts it against the path); 'License: ' below is the
           // download only (the network or the licence server).
@@ -1213,7 +1226,7 @@ var Player = (function () {
           catch (e) { emit('error', 'Licence install: ' + (e && e.message || e), { code: 'DRM_ERROR', platform: null }); }
         }).catch(function (e) {
           // The licence of a stream that was left: the error belongs to it, not to whatever plays now.
-          if (g !== openGen) return;
+          if (g !== openGen || d !== drmGen) return;
           if (typeof DiagUpload !== 'undefined') DiagUpload.apiFailed('playback_license', e.status || null, 0);
           emit('error', 'License: ' + e.message, { code: 'DRM_ERROR', platform: null });
         });
@@ -1669,6 +1682,7 @@ var Player = (function () {
     function unload() {
       var wait = preparing || Promise.resolve(), g = openGen;
       stream = null;
+      drmGen++;
       clearTimeout(stallTimer);
       if (captions) { captions.stop(); captions = null; }
       els.av.classList.add('hidden');

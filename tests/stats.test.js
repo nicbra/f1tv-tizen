@@ -9,7 +9,7 @@ const TIMING = 'https://livetiming.formula1.com/static/';
 // Loads a fresh copy of stats.js (its request cache is per-instance). `routes` maps an API path
 // (e.g. "/results.json") or a full URL to a handler (url, init) => body | { status } | throws.
 // clock (optional): { now } in ms, to test cache expiry.
-function load(routes, stored, clock) {
+function load(routes, stored, clock, globals) {
   const calls = [];
   const store = Object.assign({}, stored);
   const fetch = async (url, init) => {
@@ -25,7 +25,10 @@ function load(routes, stored, clock) {
   };
   const context = vm.createContext({
     fetch,
+    // As the browser's; a pending one doesn't hold the test run open. globals: a test's own timers.
+    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
     ...(clock ? { Date: class extends Date { static now() { return clock.now; } } } : {}),
+    ...(globals || {}),
     localStorage: {
       getItem: (k) => (k in store ? store[k] : null),
       setItem: (k, v) => { store[k] = String(v); }
@@ -475,4 +478,26 @@ test('driverSeason copes with a round that has no qualifying or sprint row', asy
   assert.equal(s.length, 4);
   assert.equal(s[0].quali, null);
   assert.equal(s[1].sprint, null);
+});
+
+test('driverInfo asked again while its first request is under way shares that request (Codex review)', async () => {
+  const { stats, calls } = load(timingRoutes());
+  const both = await Promise.all([stats.driverInfo('tok'), stats.driverInfo('tok')]);
+  assert.equal(calls.filter((c) => /Index\.json$/.test(c.url)).length, 1);
+  assert.deepEqual(plain(both[0]), plain(both[1]));
+});
+
+test('driverInfo whose request never answers frees the next visit after 20 s, instead of sharing the hung one', async () => {
+  const later = [], asked = [];
+  const { stats } = load({}, null, null, {
+    setTimeout: (fn, ms) => { later.push({ fn, ms }); return later.length; },
+    fetch: (url) => { asked.push(url); return new Promise(() => {}); }   // F1's timing server never answers
+  });
+  const first = stats.driverInfo('tok');
+  later.filter((x) => x.ms >= 15000).forEach((x) => x.fn());   // its time is up
+  const got = await Promise.race([first, new Promise((r) => setTimeout(() => r('still waiting'), 200))]);
+  assert.deepEqual(plain(got), {});
+  await new Promise((r) => setImmediate(r));
+  stats.driverInfo('tok');
+  assert.equal(asked.length, 2, 'the next visit waited on the hung request');
 });

@@ -175,14 +175,14 @@ function snapshot(t) {
   j.lastSnap = t;
 }
 
-/** Collect before replaying so tyre and timing updates are applied in timestamp order. */
-function handleLine(feed, line) {
+/** Collect before replaying so tyre and timing updates are applied in timestamp order (into its own job's). */
+function handleLine(feed, line, j) {
   var off = offsetMs(line);
-  if (off != null) job.collect.push([off, feed, line]);
+  if (off != null) j.collect.push([off, feed, line]);
 }
 
-function fetchFeed(feed) {
-  var j = job;
+/** One archive feed of job j (passed: a replaced job's remaining fetches must not take the new one's). */
+function fetchFeed(feed, j) {
   return fetch(BASE + j.path + feed + '.jsonStream', { headers: { Authorization: 'Bearer ' + j.token }, cache: 'no-store' }).then(function (r) {
     // Missing feeds (e.g. LapCount in practice) come back as 403 from the archive's storage. SessionInfo is in every
     // archive: refused, the whole archive is (not yet public, or the token not accepted), and the diagnostics say so
@@ -196,7 +196,7 @@ function fetchFeed(feed) {
     var lines = text.replace(/^\uFEFF/, '').split('\n');
     // The last piece is empty, a line still being written (its JSON doesn't parse, so it is skipped), or a
     // finished archive's last line without a line break.
-    lines.forEach(function (l) { handleLine(feed, l.replace(/\r$/, '')); });
+    lines.forEach(function (l) { handleLine(feed, l.replace(/\r$/, ''), j); });
   });
 }
 
@@ -291,7 +291,8 @@ function replayCollected() {
 
 function loadAll() {
   var j = job;
-  return FEEDS.reduce(function (p, f) { return p.then(function () { return fetchFeed(f); }); }, Promise.resolve())
+  // A load replaced meanwhile (another session) fetches nothing more (Codex review 2026-12-05: it fetched the new one's).
+  return FEEDS.reduce(function (p, f) { return p.then(function () { if (job === j) return fetchFeed(f, j); }); }, Promise.resolve())
     .then(function () {
       if (job !== j) return;
       replayCollected();
@@ -315,7 +316,8 @@ function at(arr, t) {
 // picture gets there (and briefly after a rewind) show the first live state instead of nothing.
 var LIVE_GAP_MS = 120000;
 
-function query(t) {
+/** The state at t; clockOnly: just the session clock, its part and whether it started (no standings). */
+function query(t, clockOnly) {
   var j = job;
   if (!j || j.base == null) return null;
   if (j.liveFrom != null && t < j.liveFrom && j.liveFrom - t <= LIVE_GAP_MS) t = j.liveFrom;
@@ -332,7 +334,7 @@ function query(t) {
   if (pi >= 0) out.part = j.part[pi][1];
   var ti = at(j.track, t);
   if (ti >= 0) { out.track = j.track[ti][1]; out.trackMessage = j.track[ti][2]; }
-  var si = at(j.snaps, t);
+  var si = clockOnly ? -1 : at(j.snaps, t);
   if (si >= 0) {
     out.standings = j.snaps[si][1].map(function (r) {
       var d = j.drivers[r[0]] || {};
@@ -539,7 +541,10 @@ self.onmessage = function (e) {
     if (job) { gaveUp(job); job.stopped = true; }
     start(m);
   } else if (m.cmd === 'query') {
-    self.postMessage({ type: 'state', id: m.id, state: query(m.t) });
+    // clockT: the session clock is shown for another moment than the rest (it runs behind the tower on F1's graphics).
+    var state = query(m.t), clock = m.clockT != null && state ? query(m.clockT, true) : null;
+    if (clock) { state.remaining = clock.remaining; state.part = clock.part; state.beforeStart = clock.beforeStart; }
+    self.postMessage({ type: 'state', id: m.id, state: state });
   } else if (m.cmd === 'stop') {
     if (job) { gaveUp(job); job.stopped = true; }
     if (job && job.ws) try { job.ws.close(); } catch (x) { /* closed */ }

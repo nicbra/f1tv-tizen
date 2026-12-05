@@ -1048,3 +1048,18 @@ test('a Tiledmedia request that never answers stops holding starts after 6 s: th
   assert.equal(plays(calls).filter((c) => /player_tm/.test(c.url)).length, 1);   // the hung one is not joined again
 });
 
+
+test('F1\'s 4K offer unavailable for a moment (503) is asked again after a minute; its refusal (a 500) is kept 30 min', async () => {
+  let now = Date.now();
+  const clock = class extends Date { static now() { return now; } };
+  const tmPlays = (calls) => plays(calls).filter((c) => /player_tm/.test(c.url)).length;
+  for (const [status, again] of [[503, 2], [500, 1]]) {
+    const route = (url, init) => /player_tm/.test(url) ? { status, body: { message: status === 500 ? 'Failed to evaluate stream rule' : 'Service Unavailable' } } : tmRoute()(url, init);
+    const { F1Api, calls } = api(route, { Date: clock });
+    Object.assign(F1Api.state, { ascendon: 'ASC', entitlement: 'ENT', location: { entitlement: 'PREMIUM' } });
+    await F1Api.play('42', '1033', { hdr: true, tm: true });
+    now += 2 * 60 * 1000;   // two minutes later, the same video
+    await F1Api.play('42', '1033', { hdr: true, tm: true });
+    assert.equal(tmPlays(calls), again, 'HTTP ' + status);
+  }
+});

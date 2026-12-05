@@ -184,3 +184,25 @@ test('the reader shows WebVTT cues from a segment list at the player\'s position
   }
   reader.stop();
 });
+
+test('the reader shows a live line F1 sends twice (the copy 0.5 s later) once, never beside the next line', async () => {
+  const files = { 'https://cdn/s/1.vtt': vtt([[1, '00:00:01.000', '00:00:02.000', 'Old line'], [2, '00:00:01.500', '00:00:02.500', 'Old line'],
+    [3, '00:00:02.000', '00:00:03.500', 'New line'], [4, '00:00:02.500', '00:00:04.000', 'New line'],
+    // The same words said again later, also sent twice: its copy is not shown beside the line after it either.
+    [5, '00:00:04.000', '00:00:05.000', 'Old line'], [6, '00:00:04.500', '00:00:05.500', 'Old line'],
+    [7, '00:00:05.000', '00:00:05.700', 'Last line']]) };
+  const shown = [], state = { position: 0 };
+  const track = { lang: 'eng', vtt: true, offset: 0, timescale: 1, list: [{ url: 'https://cdn/s/1.vtt', start: 0, end: 5.76 }] };
+  const reader = Ttml.reader([track], { position: () => state.position, show: (s) => shown.push(s),
+    fetch: async (url) => ({ ok: true, arrayBuffer: async () => Uint8Array.from(Buffer.from(files[url], 'utf8')).buffer }) });
+  reader.select('eng');
+  try {
+    for (const [pos, expect] of [[1.2, 'Old line'], [2.2, 'New line'], [3.2, 'New line'], [4.2, 'Old line'], [5.2, 'Last line']]) {
+      state.position = pos;
+      await wait(230);
+      assert.equal(shown.at(-1).text || null, expect, 'at ' + pos);
+    }
+  } finally {
+    reader.stop();
+  }
+});

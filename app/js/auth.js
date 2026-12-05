@@ -75,7 +75,10 @@ var Auth = (function () {
   }
 
   /** Signs out: forgets the token and the device key (the device stays listed in the account). */
-  function clear() { update({ subscriptionToken: null, authKey: null }); }
+  // Bumped by a sign-out and a cancelled pairing: a token exchange started before them saves nothing when it answers (a
+  // late answer signed the viewer back in: Codex review 2026-12-05).
+  var epoch = 0;
+  function clear() { epoch++; update({ subscriptionToken: null, authKey: null }); }
 
   // PIN pairing
 
@@ -126,7 +129,7 @@ var Auth = (function () {
    * told while the network keeps a code from coming: asked again every 5 s (it gave up at once, and only a restart helped).
    */
   function pair(onCode, onTrouble) {
-    var cancelled = false;
+    var cancelled = false, ownKey = null;
     var timer = null;
     var p = new Promise(function (resolve, reject) {
       function fresh() {
@@ -152,7 +155,8 @@ var Auth = (function () {
               var status = String(st.Status);
               if (status === STATUS.COMPLETE) {
                 update({ authKey: key });
-                return byDevice().then(resolve, reject);
+                ownKey = key;
+                return byDevice().then(function (t) { if (!cancelled) resolve(t); }, function (e) { if (!cancelled) reject(e); });
               }
               if (status === STATUS.EXPIRED || status === STATUS.INVALID) return fresh();
               poll(code, key);
@@ -163,19 +167,31 @@ var Auth = (function () {
       }
       fresh();
     });
-    p.cancel = function () { cancelled = true; clearTimeout(timer); };
+    // Cancelled once the code was confirmed (its token exchange under way): that exchange saves nothing, and the key
+    // this pairing saved goes too (no other key, no other exchange), unless it already signed in.
+    var done = false;
+    p.then(function () { done = true; }, function () { done = true; });
+    p.cancel = function () {
+      if (cancelled || done) return;
+      cancelled = true;
+      clearTimeout(timer);
+      if (!ownKey) return;
+      epoch++;
+      if (load().authKey === ownKey && !load().subscriptionToken) update({ authKey: null });
+    };
     return p;
   }
 
   /** Trades the paired device's key for a fresh subscription token. */
   function byDevice() {
-    var s = load();
+    var s = load(), started = epoch;
     return accountPost('/v2/account/subscriber/authenticate/by-device', {
       AuthenticationKey: s.authKey,
       DeviceId: s.deviceId,
       DistributionChannel: PROFILE.distributionChannel,
       Language: PROFILE.language
     }, false).then(function (res) {
+      if (epoch !== started) { var gone = new Error('Signed out meanwhile'); gone.stale = true; throw gone; }
       var t = res.data && res.data.subscriptionToken;
       if (!t) throw new Error('No token in by-device response');
       update({ subscriptionToken: t, authKey: res.AuthenticationKey || s.authKey });
@@ -190,6 +206,7 @@ var Auth = (function () {
   function renew() {
     if (!isPaired()) return Promise.resolve(null);
     return byDevice().catch(function (e) {
+      if (e && e.stale) return null;   // signed out while it was asked: signed out it stays
       renewFailed(e);
       if (e && (e.fault || (e.status >= 400 && e.status < 500) || /No token/.test(e.message))) return null;
       throw e;

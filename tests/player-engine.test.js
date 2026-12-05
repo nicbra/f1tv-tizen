@@ -518,6 +518,26 @@ test('a licence download that fails after its stream was left does not fail the 
   assert.deepEqual(errors, []);
 });
 
+test('a licence download that fails after AVPlay was left for a Shaka feed does not fail the Shaka feed (Codex review)', async () => {
+  let failLicence;
+  const av = fakeAvPlay();
+  const P = await player(av, undefined, () => Promise.resolve(), { atob, btoa,
+    fetch: async (url) => (url === 'https://lic/a' ? new Promise((resolve, reject) => { failLicence = reject; }) : { ok: true, text: async () => '', json: async () => ({}) })
+  });
+  const errors = [];
+  P.on('error', (e) => errors.push(String(e)));
+  await P.load({ url: 'https://cdn/a.m3u8', licenseUrl: 'https://lic/a', info: { dynamic: false } }, null).catch(() => {});
+  av.listener.ondrmevent('WIDEVINE', { name: 'Challenge', challenge: '', session_id: 's' });
+  await P.unload();
+  P.forceEngine = 'shaka';
+  P.videos[0].play = P.videos[1].play = () => Promise.resolve();
+  await P.load({ url: 'https://ott-video-fer-cf.formula1.com/x/index.m3u8', licenseUrl: '', multiFeed: true, info: { dynamic: false } }, null);
+  assert.equal(P.engineName(), 'shaka');
+  failLicence(new Error('network'));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(errors, []);
+});
+
 test('a feed switch cancelled by BACK no longer hides the end of the next video', async () => {
   let loads = 0;
   // The switch's load stays pending; the viewer leaves; the next video then plays to its end.
@@ -1055,6 +1075,23 @@ test('subtitles F1 repeats in the next segment show once, and ones cut to 1 ms s
     [86.5, 89, 'AND WHO IS GOING TO BE ON POLE']]);
 });
 
+test('a live subtitle F1 sends twice, the copy 0.5 s later, shows once: one line at a time (user, 2026-12-05)', async () => {
+  const P = await player(fakeAvPlay());
+  const display = new P.SimpleTextDisplayer(P.videos[0]);
+  const cue = (start, end, text) => ({ startTime: start, endTime: end, text });
+  // As recorded on the TV (Pre-Qualifying Show, Abu Dhabi 2026): every line again 0.5 s later.
+  display.append([cue(1414.925, 1417.365, 'to just give their rookie the best shot.'), cue(1415.425, 1417.865, 'to just give their rookie the best shot.'),
+    cue(1417.365, 1418.685, 'That\'s why they went out on the green.'), cue(1417.865, 1419.185, 'That\'s why they went out on the green.'),
+    cue(1418.685, 1420.525, 'So science here is already'), cue(1419.185, 1421.025, 'So science here is already')]);
+  const cues = P.videos[0].textTracks[0].cues;
+  assert.deepEqual(cues.map((c) => [c.startTime, c.endTime]), [[1414.925, 1417.365], [1417.365, 1418.685], [1418.685, 1420.525]]);
+  const shownAt = (t) => cues.filter((c) => c.startTime <= t && t < c.endTime).length;
+  for (let t = 1414.95; t < 1420.5; t += 0.1) assert.ok(shownAt(t) <= 1, 'two lines at ' + t.toFixed(2));
+  // A line said again later is not a copy.
+  display.append([cue(1440, 1441, 'Yes.'), cue(1443, 1444, 'Yes.')]);
+  assert.equal(cues.filter((c) => c.text === 'Yes.').length, 2);
+});
+
 test('the frozen-HDR reload keeps the viewer\'s commentary and subtitles', async () => {
   // A new load starts on the stream's defaults; F1 marks French subtitles as the default.
   const timers = [];
@@ -1428,7 +1465,7 @@ test('a switch that changes the sound codec (a new MediaSource: the frame count 
   await P.unload();
 });
 
-test('a feed switch keeps the sound codec playing when the new feed has it (no 5.1 <-> stereo change, which needs a new MediaSource)', async () => {
+test('a feed switch plays the new feed\'s 5.1, also after a stereo feed (user, 2026-12-05: 5.1 over the faster switch)', async () => {
   const P = await player(fakeAvPlay(), { 'f1tv.settings': JSON.stringify({ audio: 'eng' }) }, async () => {});
   comboShaka(P);
   const v = P.videos[0];
@@ -1444,7 +1481,34 @@ test('a feed switch keeps the sound codec playing when the new feed has it (no 5
   P.context.buffered = { video: [] };
   const done = P.switchTo({ url: 'https://cdn/f1/master.m3u8', hdr: true, licenseUrl: '', multiFeed: true, info: { dynamic: false },
     combo: { uri: 'blob:combo', k: 1, info: comboInfo }, comboSwitch: true }, null);
-  assert.equal(P.context.selected[0][0], 2, 'F1 LIVE\'s stereo after a stereo feed, not its 5.1');
+  assert.equal(P.context.selected[0][0], 3, 'F1 LIVE\'s 5.1 after a stereo feed, not its stereo');
+  P.context.buffered = { video: [{ start: 97, end: 103.8 }] };
+  await new Promise((r) => setTimeout(r, 100));
+  frames = 0;   // Shaka's 'reload' for the new sound codec: a new MediaSource, the count starts again
+  await new Promise((r) => setTimeout(r, 100));
+  frames = 4;
+  await done;
+  assert.equal(P.stream().combo.k, 1);
+  await P.unload();
+});
+
+test('between two versions with as many channels, a feed switch keeps the sound codec playing', async () => {
+  const P = await player(fakeAvPlay(), { 'f1tv.settings': JSON.stringify({ audio: 'eng' }) }, async () => {});
+  comboShaka(P);
+  const v = P.videos[0];
+  let frames = 100;
+  Object.assign(v, { play: () => Promise.resolve(), currentTime: 100, getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) });
+  const mainAc3 = { id: 1, bandwidth: 7300000, height: 1080, width: 1920, language: 'en', channelsCount: 6, audioCodec: 'ac-3', active: true };
+  const liveEc3 = { id: 2, bandwidth: 7300002, height: 1080, width: 1920, language: 'en', channelsCount: 6, audioCodec: 'ec-3' };
+  const liveAc3 = { id: 3, bandwidth: 7300001, height: 1080, width: 1920, language: 'en', channelsCount: 6, audioCodec: 'ac-3' };
+  P.context.variants = [mainAc3, liveEc3, liveAc3];
+  await P.load({ url: 'https://cdn/f0/master.m3u8', hdr: true, licenseUrl: '', multiFeed: true, info: { dynamic: false },
+    combo: { uri: 'blob:combo', k: 0, info: comboInfo } }, null);
+  P.context.selected = [];
+  P.context.buffered = { video: [] };
+  const done = P.switchTo({ url: 'https://cdn/f1/master.m3u8', hdr: true, licenseUrl: '', multiFeed: true, info: { dynamic: false },
+    combo: { uri: 'blob:combo', k: 1, info: comboInfo }, comboSwitch: true }, null);
+  assert.equal(P.context.selected[0][0], 3, 'the same Dolby codec, no new MediaSource');
   P.context.buffered = { video: [{ start: 97, end: 103.8 }] };
   await new Promise((r) => setTimeout(r, 100));
   frames += 5;

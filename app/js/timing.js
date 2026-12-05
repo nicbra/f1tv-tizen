@@ -136,14 +136,17 @@ var Timing = (function () {
     });
   }
 
-  /** Resolves with the timing state at UTC ms t, or null. */
-  function query(t) {
+  /**
+   * Resolves with the timing state at UTC ms t, or null; clockT (optional): the session clock, its part and the start
+   * as at that moment instead (the tower asks four times a second: one answer for both).
+   */
+  function query(t, clockT) {
     if (!ready || !worker) return Promise.resolve(null);
     return new Promise(function (resolve) {
       var id = ++seq;
-      waiting[id] = resolve;
-      worker.postMessage({ cmd: 'query', id: id, t: t });
-      setTimeout(function () { if (waiting[id]) { delete waiting[id]; resolve(null); } }, 2000);
+      var timer = setTimeout(function () { if (waiting[id]) { delete waiting[id]; resolve(null); } }, 2000);
+      waiting[id] = function (state) { clearTimeout(timer); resolve(state); };
+      worker.postMessage({ cmd: 'query', id: id, t: t, clockT: clockT == null ? null : clockT });
     });
   }
 

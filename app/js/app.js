@@ -47,6 +47,9 @@
     navSeq++;
     // A feed asked for while another loaded is dropped once the viewer goes anywhere but the player.
     if (name !== 'player') queuedFeed = null;
+    // Out of the session (not its feed list): its timing goes too, a live race's socket and history with it (they
+    // went on in the menus until the next video: Codex review 2026-12-05). Its feeds keep the archive loaded.
+    if (name !== 'player' && name !== 'feeds') Timing.stop();
     hidePlaybackFeedback();
     // Leaving the screen drops a tab the top bar was about to open. A list drawn on the same screen (Schedule's
     // calendar arriving while the viewer glided on to Standings) keeps it, or that tab would never open.
@@ -1472,7 +1475,10 @@
     if (kind) standingsKind = kind;
     listLoading('Standings', 'Loading…', 'standings');
     var seq = navSeq;
-    Promise.all([Stats.driverStandings(), Stats.constructorStandings(), Stats.lastRace(), Stats.driverInfo(F1Api.state.ascendon)])
+    // Headshots and team colours only decorate: the standings show without them after 3 s (a slow timing server held
+    // the whole screen on Loading…; Codex review 2026-12-05). They are kept for a day when they come.
+    var decoration = Promise.race([Stats.driverInfo(F1Api.state.ascendon), new Promise(function (r) { setTimeout(function () { r({}); }, 3000); })]);
+    Promise.all([Stats.driverStandings(), Stats.constructorStandings(), Stats.lastRace(), decoration])
       .then(function (all) {
         if (seq !== navSeq) return;
         var ds = all[0], cs = all[1], last = all[2], info = all[3];
@@ -2462,10 +2468,9 @@
         if (then) mvAfterStart(feedsCtx, then);
         return;
       }
-      if (feedsCtx.single) {
-        var ctx = feedsCtx;
-        resumeReady.then(function () { if (feedsCtx === ctx && screen === 'feeds') chooseStart(0); });
-      }
+      // A single-feed video starts at once, with the same 3 s for its saved position as an OK on a feed (chooseStart):
+      // it waited for the answer itself, up to the request's 20 s (Codex review 2026-12-05).
+      if (feedsCtx.single && screen === 'feeds') chooseStart(0);
     }).catch(function (e) {
       if (seq !== navSeq) return;
       if (F1Api.preLive(e) && tile.event) return waitForAir(contentId, tile, auto);
@@ -3757,7 +3762,11 @@
           // H.264 multiview: AVPlay shows the big feed in its place from the start.
           if (stream.grid && stream.grid.engine === 'h264') Player.setGridRect(mvBigRect(stream.grid.layout));
           dplay('loading', trial, stream);
-          if (!from) return comboBound(Player.load(stream, start), stream).then(function () { feedsCtx.playing = i; });
+          if (!from) return comboBound(Player.load(stream, start), stream).then(function () {
+            feedsCtx.playing = i;
+            // A retry of what the viewer had paused: paused again (it reopened playing; Codex review 2026-12-05).
+            if (opts.paused && !stale() && Player.stream() === stream && !Player.isPaused()) Player.togglePause();
+          });
           return comboBound(Player.switchTo(stream, start), stream).then(function () {
             feedsCtx.playing = i;
             // An instant switch has no lead to learn from: it plays on from where the player was.
@@ -4054,7 +4063,11 @@
     var o = { recover: true, retry: true };
     if (phase === 'load' && opts.switching) o.switching = true;
     var pause = switchPause != null ? switchPause : from ? from.paused : null;
+    // A failure while it played: the viewer's own pause at that moment (not the element's, which a failure may stop).
+    if (pause == null && phase !== 'load' && stream && Player.stream() === stream && Player.engineName()) pause = Player.isViewerPaused();
+    if (pause == null && opts.paused) pause = true;   // a retry of a paused retry that failed while loading
     if (pause != null && o.switching) o.switchPaused = pause;
+    else if (pause) o.paused = true;   // a fresh load opens playing: paused again once it has loaded
     var pos = phase !== 'load' && stream && Player.stream() === stream ? Player.position() : 0;
     if (pos > 0) {
       // At LIVE, playing: LIVE again. Paused there, the moment it is paused at (the edge moves on meanwhile).
@@ -4153,12 +4166,14 @@
   var osdShown = false;   // the bar is up (the paused pill shows only without it)
 
   function showOsd() {
+    var was = osdShown;
     osdShown = true;
     $('paused-pill').classList.add('hidden');
     $('osd').classList.remove('hidden');
     $('screen-player').classList.add('osd-visible');
     clearTimeout(osdTimer);
     osdTimer = setTimeout(osdTimeout, 4000);
+    if (!was && screen === 'player') drawOsd();   // up to date the moment it appears, not at the next tick
   }
 
   /**
@@ -4199,6 +4214,12 @@
     updatePausedPill();
     if (!loadingFeed) playbackProgress();
     if (!loadingFeed && !pending && uploading()) dplay('tick', Player.position(), Player.isPaused(), !!document.hidden);
+    // The bar's text, marks and hints only while it shows (showOsd draws it at once): hidden, this ran twice a second
+    // through a whole race, track lists and all (Codex review 2026-12-05).
+    if (osdShown) drawOsd();
+  }
+
+  function drawOsd() {
     var pos = Player.position();
     var r = Player.range();
     // While a stream (re)loads it has no position yet.
@@ -4593,7 +4614,7 @@
   /** The playing feed (or multiview) loaded again where it is (at LIVE if it was there), not as a retry of a failure. */
   function reloadHere(a) {
     var o = a.atLive ? { atLive: true } : retryFrom('play', Player.stream(), {}, null);
-    delete o.recover; delete o.retry;
+    delete o.recover; delete o.retry; delete o.paused;   // it plays: not paused, or the viewer just pressed play
     feedsCtx.stale = null;
     diag('app.back-reload', { awayMin: Math.round((Date.now() - a.at) / 60000), atLive: !!a.atLive, multiview: !!feedsCtx.multiview });
     if (!queuedFeed && screen === 'player') playFeed(feedsCtx.index, o);
@@ -5039,7 +5060,19 @@
    * with each feed in its place (the arrows move between places, OK opens the feed list for that place),
    * feed names on the video, and Show. focus: 'layout:<name>', 'slot<k>' or a row key.
    */
+  /**
+   * Watch options left for another page (the multiview editor): its choices still shown apply now, as when it closes.
+   * A pending one (Sound from) applied 2 s later instead, closing the editor and loading anew (Codex review 2026-12-05).
+   */
+  function settleChoices() {
+    var commits = panel && panel.commits;
+    if (!commits) return;
+    panel.commits = null;
+    commits.forEach(function (c) { c(); });
+  }
+
   function openMultiview(focus) {
+    settleChoices();
     var box = $('panel-list');
     box.innerHTML = '';
     panelScroll(0);
@@ -5293,17 +5326,16 @@
   var TIMING_LAG = 5.3;   // tower, lap counter, flags
   var CLOCK_LAG = 7.4;    // session clock, Q1/Q2/Q3 and the race start
 
-  /** Timing state matching the picture stamped `wall` (Unix seconds). */
+  /** Timing state matching the picture stamped `wall` (Unix seconds): the session clock with its own lag. */
   function timingAt(wall) {
-    return Promise.all([Timing.query((wall - TIMING_LAG) * 1000), Timing.query((wall - CLOCK_LAG) * 1000)])
-      .then(function (r) {
-        if (r[0] && r[1]) { r[0].remaining = r[1].remaining; r[0].part = r[1].part; r[0].beforeStart = r[1].beforeStart; }
-        return r[0];
-      });
+    return Timing.query((wall - TIMING_LAG) * 1000, (wall - CLOCK_LAG) * 1000);
   }
 
   function timingTick() {
     if (screen !== 'player' || towerHold) return;
+    // Only while something shows it: the tower (and a multiview's data space), the bar's lap and clock, or the paused
+    // pill's. Skipped, it is dropped (not left old for the bar to show when it appears; review 2026-12-05).
+    if (!Settings.get('timing') && !osdShown && !Player.isPaused()) { timingState = null; return; }
     // No timing for this video, or not loaded yet: clear the tower rather than leave it frozen.
     if (!Timing.isReady()) {
       if (timingState) { timingState = null; renderTower(); }

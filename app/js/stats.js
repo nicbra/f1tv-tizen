@@ -135,14 +135,22 @@ var Stats = (function () {
 
   /**
    * Headshots and colours by driver code from F1's latest timing archive (requires a token).
-   * Cached for a day; resolves {} when unavailable.
+   * Cached for a day; resolves {} when unavailable. One request at a time: a second visit shares the one under way.
    */
+  var infoAsking = null;
   function driverInfo(token) {
     try {
       var c = JSON.parse(localStorage.getItem(INFO_KEY) || 'null');
       if (c && Date.now() - c.at < 86400000) return Promise.resolve(c.byCode);
     } catch (e) { /* ignore */ }
     if (!token) return Promise.resolve({});
+    if (infoAsking) return infoAsking;
+    // At most 20 s shared: a request that never answers would otherwise keep every later visit waiting on it.
+    var asking = infoAsking = Promise.race([fetchInfo(token), new Promise(function (r) { setTimeout(function () { r({}); }, 20000); })]);
+    asking.then(function () { if (infoAsking === asking) infoAsking = null; });
+    return asking;
+  }
+  function fetchInfo(token) {
     var H = { Authorization: 'Bearer ' + token };
     var year = new Date().getUTCFullYear();
     return fetch(TIMING + year + '/Index.json', { headers: H }).then(function (r) { return r.text(); }).then(function (t) {

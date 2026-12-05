@@ -67,9 +67,9 @@ function timingWorker(sessionPath, token, request = fetch) {
   // Observe the first heartbeat without changing how the worker builds its median clock.
   let firstHeartbeat = null;
   const handleLine = ctx.handleLine;
-  ctx.handleLine = (feed, line) => {
+  ctx.handleLine = (feed, line, job) => {
     if (feed === 'Heartbeat' && firstHeartbeat == null) firstHeartbeat = heartbeatBase(line);
-    handleLine(feed, line);
+    handleLine(feed, line, job);
   };
   self.onmessage({ data: { cmd: 'load', path: sessionPath, token, live: false } });
   return new Promise((resolve, reject) => {

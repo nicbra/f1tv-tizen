@@ -184,3 +184,50 @@ test('renew rejects on a network or server error, so a blip does not look like b
   const { Auth: fault } = auth(() => ({ Fault: { Code: 1, Message: 'Device not found' } }), { authKey: 'K', deviceId: 'd' });
   assert.equal(await fault.renew(), null);
 });
+
+test('a pairing cancelled while its token is being fetched does not sign in, also when the token comes (Codex review)', async () => {
+  let answer;
+  const ok = account({ pending: 0 });
+  const { Auth, saved } = auth((path, body) => path.endsWith('by-device') ? new Promise((r) => { answer = () => r(ok(path, body)); }) : ok(path, body));
+  let settled = false;
+  const job = Auth.pair(() => {});
+  job.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; i < 10 && !answer; i++) await new Promise((r) => setImmediate(r));
+  job.cancel();   // "Browse without signing in" while the token is on its way
+  answer();
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(settled, false);
+  assert.equal(Auth.token(), null);
+  assert.equal(saved().authKey, undefined);
+  assert.equal(Auth.isPaired(), false);
+});
+
+test('a renewal answered after signing out leaves the TV signed out (Codex review)', async () => {
+  let answer;
+  const ok = account();
+  const { Auth, saved } = auth((path, body) => new Promise((r) => { answer = () => r(ok(path, body)); }), { authKey: 'KEY1', deviceId: 'tizen-1' });
+  const renewing = Auth.renew();
+  for (let i = 0; i < 5 && !answer; i++) await new Promise((r) => setImmediate(r));
+  Auth.clear();   // signed out meanwhile
+  answer();
+  assert.equal(await renewing, null);
+  assert.equal(Auth.token(), null);
+  assert.equal(saved().authKey, undefined);
+});
+
+test('cancelling a pairing that already signed in keeps the sign-in', async () => {
+  const { Auth } = auth(account({ pending: 0 }));
+  const job = Auth.pair(() => {});
+  assert.ok(await job);
+  job.cancel();
+  assert.ok(Auth.token());
+});
+
+test('cancelling a pairing before its code was confirmed leaves an existing device key alone', async () => {
+  const { Auth, saved } = auth((path) => path.endsWith('Code') ? { RendezvousCode: 'c', AuthenticationKey: 'NEW' } : { Status: '2' },
+    { authKey: 'OLD', deviceId: 'tizen-1' });
+  const job = Auth.pair(() => {});
+  await new Promise((r) => setImmediate(r));
+  job.cancel();
+  assert.equal(saved().authKey, 'OLD');
+});

@@ -273,7 +273,13 @@ async function boot(options = {}) {
       if (m.cmd === 'stop') this.path = null;
       if (m.cmd === 'query') {
         const path = this.path;
-        const reply = () => this.onmessage({ data: { type: 'state', id: m.id, state: path ? timing.state(path, m.t) : null } });
+        // As the worker: the state at t, its session clock as at clockT (the clock graphic runs further behind).
+        const answer = () => {
+          const s = path ? timing.state(path, m.t) : null, c = s && m.clockT != null ? timing.state(path, m.clockT) : null;
+          if (c) Object.assign(s, { remaining: c.remaining, part: c.part, beforeStart: c.beforeStart });
+          return s;
+        };
+        const reply = () => this.onmessage({ data: { type: 'state', id: m.id, state: answer() } });
         if (timing.hold) timing.held.push(reply); else Promise.resolve().then(reply);
       }
     }
@@ -1263,6 +1269,17 @@ test('Standings opens a driver, and BACK returns to the same row', async () => {
   assert.equal(app.screen(), 'browse');
 });
 
+test('Standings show within 3 s when the headshots (F1\'s timing server) don\'t come (Codex review)', async () => {
+  const app = await boot();
+  app.stats.driverInfo = () => new Promise(() => {});   // the timing server never answers
+  await app.press('UP');
+  await app.pick(/^Standings$/, ['RIGHT']);
+  await app.advance(3500);
+  assert.match(app.$('list-sub').textContent, /after round 19/, 'still Loading…');
+  await app.pick(/^P2.*Oscar Piastri/, ['DOWN']);   // the rows are there, without their headshots
+  assert.equal(app.$('list-title').textContent, 'Oscar Piastri');
+});
+
 test('Standings switches between drivers and constructors with LEFT/RIGHT, and BACK keeps the chosen list', async () => {
   const app = await boot();
   await app.press('UP');
@@ -1314,6 +1331,19 @@ test('a single-feed video plays at once, and BACK returns to the tile it was ope
   await app.press('BACK', 'BACK');
   assert.equal(app.screen(), 'browse');
   assert.match(app.focused(), /^ McLaren/);
+});
+
+test('a single-feed video whose saved position is slow to come starts within 3 s anyway (Codex review)', async () => {
+  const app = await boot();
+  const resume = deferred();
+  app.net.resume = () => resume.promise;
+  await app.pick(/^ McLaren/);
+  await app.advance(3500);
+  assert.equal(app.screen(), 'player', 'still waiting for the saved position');
+  assert.equal(app.player.loads.length, 1);
+  resume.resolve(1800);
+  await app.advance(500);
+  assert.equal(app.player.loads.length, 1, 'the late answer started it again');
 });
 
 test('browsing commentary languages applies only the one chosen: on OK, or once the presses stop', async () => {
@@ -1557,6 +1587,41 @@ test('live 4K HDR with 5.1 that errors before its first position retries stereo 
   assert.ok(app.player.current.noSurround && app.player.current.hdrEncrypted, 'the same HDR, in stereo');
   // Position 0 of the window would be over an hour behind live (a shift the helper can't serve).
   assert.ok(load.start == null && !(app.player.current.startDelay > 0), 'retried at the live point, not ' + app.player.current.startDelay + ' s behind');
+});
+
+test('a video the viewer paused stays paused through a retry after a failure (Codex review)', async () => {
+  const app = await boot();
+  await play(app, 'Race');
+  app.player.pos = 600;
+  await app.advance(2000);
+  await app.press('PAUSE');
+  assert.equal(app.context.Player.isPaused(), true);
+  const loads = app.player.loads.length;
+  app.player.listeners.error('Playback error 1002', { code: 'NETWORK_ERROR', platform: '1002' });
+  await app.advance(3000);
+  assert.ok(app.player.loads.length > loads, 'it tried again');
+  assert.equal(app.context.Player.isPaused(), true, 'the retry played what the viewer had paused');
+  // Its retry fails while loading: the next one still keeps the pause.
+  const held = deferred();
+  app.player.hold = held;
+  app.player.listeners.error('Playback error 1002', { code: 'NETWORK_ERROR', platform: '1002' });
+  await app.advance(1000);
+  app.player.hold = null;
+  held.reject(Object.assign(new Error('Playback error 1002'), { diag: { code: 'NETWORK_ERROR', platform: '1002' } }));
+  await app.advance(3000);
+  assert.equal(app.context.Player.isPaused(), true, 'the second retry played what the viewer had paused');
+});
+
+test('a video that plays goes on playing after a retry', async () => {
+  const app = await boot();
+  await play(app, 'Race');
+  app.player.pos = 600;
+  await app.advance(2000);
+  const loads = app.player.loads.length;
+  app.player.listeners.error('Playback error 1002', { code: 'NETWORK_ERROR', platform: '1002' });
+  await app.advance(3000);
+  assert.ok(app.player.loads.length > loads);
+  assert.equal(app.context.Player.isPaused(), false);
 });
 
 test('a TV that has learned the 5.1 fails asks for encrypted HDR without it', async () => {
@@ -2928,6 +2993,24 @@ test('live: no combined master (whether every feed\'s live playlist grows in ste
   assert.equal(app.combos.length, built, 'nothing built for live');
 });
 
+test('Sound from chosen just before opening the multiview editor applies then, and leaves the editor open (Codex review)', async () => {
+  const app = await premiumHdr({ play: premiumOffer });
+  const grid = await playingBig2(app);
+  const loads = app.player.loads.length;
+  await app.press('UP');
+  await app.moveTo(/^Sound from/, ['UP', 'DOWN']);
+  await app.press('RIGHT');
+  await app.moveTo(/^Multiview/, ['UP', 'DOWN']);
+  await app.press('ENTER');   // within the 2 s the choice takes to settle
+  await app.advance(500);
+  assert.equal(app.$('panel-title').textContent, 'Multiview');
+  await app.advance(4000);
+  assert.ok(!app.$('panel').classList.contains('hidden'), 'the editor closed by itself');
+  assert.equal(app.$('panel-title').textContent, 'Multiview');
+  assert.equal(app.player.loads.length, loads + 1, 'the sound chosen applies once');
+  assert.equal(app.player.current.grid.audio, grid.slots[1]);
+});
+
 test('in a multiview, Sound from picks the feed the commentary comes from, once the choice settles', async () => {
   const app = await premiumHdr({ play: premiumOffer });
   const grid = await playingBig2(app);
@@ -3079,6 +3162,41 @@ test('turning the timing overlay off in the account settings keeps the tower hid
   await app.advance(1000);
   assert.equal(app.towerShown(), false);
   assert.match(app.$('osd-feed').textContent, /Lap 10\/58/);   // the lap still shows in the bar
+});
+
+test('with the timing overlay off, timing is asked only while the bar shows the lap; leaving the session stops it', async () => {
+  const app = await boot();
+  app.context.Settings.set('timing', false);
+  app.timing.state = raceTiming;
+  await play(app, 'Race');
+  app.timing.loaded();
+  app.player.pos = 1800;
+  await app.advance(6000);   // the bar has hidden
+  const w = app.timing.workers.at(-1), queries = () => w.sent.filter((m) => m.cmd === 'query').length;
+  const before = queries();
+  await app.advance(5000);
+  assert.equal(queries(), before, 'asked while nothing showed it');
+  await app.press('LEFT');   // the bar again, with the lap
+  await app.advance(1000);
+  assert.ok(queries() > before);
+  assert.match(app.$('osd-feed').textContent, /Lap 10\/58/);
+  await app.press('BACK', 'BACK', 'BACK');
+  assert.equal(app.screen(), 'browse');
+  assert.equal(w.sent.at(-1).cmd, 'stop', 'a live race\'s timing went on in the menus');
+});
+
+test('with the timing overlay off, the paused pill still shows the lap it is paused at', async () => {
+  const app = await boot();
+  app.context.Settings.set('timing', false);
+  app.timing.state = raceTiming;
+  await play(app, 'Race');
+  app.timing.loaded();
+  app.player.pos = 0;        // before the start, while the bar shows
+  await app.advance(6000);   // the bar has hidden
+  app.player.pos = 1800;     // lap 10 by now
+  app.player.paused = true;  // paused without a key (another app came in front, say)
+  await app.advance(1000);
+  assert.match(app.$('paused-pill').innerHTML, /paused-info">Lap 10\/58</);
 });
 
 test('the account settings offer 4K HDR on HDR TVs only, and switching it off is remembered', async () => {
@@ -3793,6 +3911,7 @@ test('a live stream whose own live point lies further back (player_tm multiview,
   await app.advance(10000);   // learned 8 s after it played, from playback that ran all along
   app.player.progress = false;
   app.player.pos = 4583;
+  await app.press('GREEN');   // the bar, where LIVE shows (a key that does nothing else)
   await app.advance(600);
   assert.equal(app.$('osd-live').textContent, 'Live');
   await app.press('UP');
@@ -3800,6 +3919,7 @@ test('a live stream whose own live point lies further back (player_tm multiview,
   await app.press('BACK');
   // Really behind it still offers the way back.
   app.player.pos = 3000;
+  await app.press('GREEN');
   await app.advance(600);
   assert.equal(app.$('osd-live').textContent, 'Watch live');
 });
@@ -3846,6 +3966,7 @@ test('a switch made at LIVE into a stream whose live point lies further back cou
   app.player.progress = true;
   await app.advance(10000);
   app.player.progress = false;
+  await app.press('GREEN');   // the bar, where LIVE shows
   await app.advance(600);
   assert.equal(app.$('osd-live').textContent, 'Live');
 });
@@ -6341,4 +6462,21 @@ test('a race on a driver\'s page opens its weekend, and BACK returns to that rac
   assert.match(app.focused(), /^R19/);
   await app.press('BACK');
   assert.equal(app.$('list-title').textContent, 'Standings');
+});
+
+test('the hidden player bar is not redrawn twice a second; it is up to date the moment it shows (Codex review)', async () => {
+  const app = await boot();
+  await play(app, 'Race');
+  app.player.pos = 600;
+  await app.advance(6000);   // the bar has hidden
+  let reads = 0;
+  const tracks = app.context.Player.tracks;
+  app.context.Player.tracks = function () { reads++; return tracks.apply(this, arguments); };
+  const before = app.$('osd-pos').textContent;
+  app.player.pos = 900;
+  await app.advance(5000);
+  assert.equal(reads, 0, 'track lists read for a hidden bar');
+  assert.equal(app.$('osd-pos').textContent, before);
+  await app.press('GREEN');
+  assert.notEqual(app.$('osd-pos').textContent, before, 'shown with the old time');
 });

@@ -19,7 +19,7 @@ function timing(index, exists, extra) {
     if (!url.endsWith('/Index.json')) return { ok: !!exists && exists(url), text: async () => '' };
     return index ? { ok: true, text: async () => '﻿' + JSON.stringify(index) } : { ok: false, text: async () => '' };
   };
-  const context = vm.createContext(Object.assign({ Worker, fetch, setTimeout, Date, JSON }, extra));
+  const context = vm.createContext(Object.assign({ Worker, fetch, setTimeout, clearTimeout, Date, JSON }, extra));
   vm.runInContext(readFileSync('app/js/timing.js', 'utf8'), context);
   return { Timing: context.Timing, workers, fetches };
 }
@@ -195,7 +195,7 @@ test('a session whose timing failed to load is tried again on the next load', as
   const fetch = async () => { if (fail) throw new Error('offline'); return { ok: true, text: async () => JSON.stringify({ Meetings: [] }) }; };
   const vm = require('node:vm');
   let now = Date.parse('2026-10-28T20:00:00Z');
-  const context = vm.createContext({ Worker, fetch, setTimeout, JSON, Date: class extends Date { static now() { return now; } } });
+  const context = vm.createContext({ Worker, fetch, setTimeout, clearTimeout, JSON, Date: class extends Date { static now() { return now; } } });
   vm.runInContext(readFileSync('app/js/timing.js', 'utf8'), context);
   context.Timing.load(meta, 'T', false);
   await tick(); await tick();
@@ -256,4 +256,24 @@ test('a timing archive or live feed F1 refused: the diagnostics say with which H
     { error_category: 'http', reconnect_outcome: 'not_attempted', http_status: 403 },
     { error_category: 'http', reconnect_outcome: 'reconnected', http_status: 503 },
     { error_category: 'network', reconnect_outcome: 'failed' }]);
+});
+
+test('an answered timing query leaves no timer behind (the tower asks four times a second)', async () => {
+  const live = new Set();
+  let id = 0;
+  const setT = (fn, ms) => { const t = ++id; live.add(t); return t; };
+  const clearT = (t) => { live.delete(t); };
+  const { Timing, workers } = timing({ Meetings: [] }, null, { setTimeout: setT, clearTimeout: clearT });
+  Timing.load(meta, 'T', false);
+  await tick(); await tick();
+  const w = workers[0];
+  w.onmessage({ data: { type: 'loaded', info: {} } });
+  for (let i = 0; i < 8; i++) {
+    const answer = Timing.query(1000 + i, 900 + i);
+    const q = w.sent.at(-1);
+    assert.equal(q.clockT, 900 + i, 'the clock\'s moment goes with the same question');
+    w.onmessage({ data: { type: 'state', id: q.id, state: { lap: 5 } } });
+    await answer;
+  }
+  assert.equal(live.size, 0);
 });

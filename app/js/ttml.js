@@ -191,12 +191,18 @@
       if (next) load(next);
       // Keep only the segments around the playhead; a seek back loads its segments again.
       Object.keys(loaded).forEach(function (n) { if (Math.abs(n - s.number) > 3) delete loaded[n]; });
-      // F1 repeats each cue in the following segments: one line per text.
-      var active = [], texts = {};
-      [s.number - 1, s.number].forEach(function (n) {
-        ((loaded[n] && loaded[n].cues) || []).forEach(function (c) {
-          if (c.begin <= m && m < c.end && !texts[c.text]) { texts[c.text] = true; active.push(c); }
-        });
+      // F1 repeats each cue in the following segments: one line per text. Its live subtitles also come twice, the copy
+      // 0.5 s later (Abu Dhabi 2026-12-05): a copy of a line still showing is no line of its own, so it isn't shown
+      // beside the next one either (player.js tidyCues, for Shaka's own subtitles).
+      var all = [], last = {}, active = [], texts = {};
+      [s.number - 1, s.number].forEach(function (n) { all = all.concat((loaded[n] && loaded[n].cues) || []); });
+      // In time order, cues starting together in the order they came (older engines don't sort stably: review).
+      all.forEach(function (c, i) { c.order = i; });
+      all.sort(function (a, b) { return a.begin - b.begin || a.order - b.order; }).forEach(function (c) {
+        var before = last[c.text];
+        if (before && c.begin > before.begin && c.begin - before.begin < 1 && c.begin < before.end) return;
+        last[c.text] = c;   // the line said again later is compared with that one
+        if (c.begin <= m && m < c.end && !texts[c.text]) { texts[c.text] = true; active.push(c); }
       });
       active.sort(function (a, b) { return a.begin - b.begin; });
       show(active.map(function (c) { return c.text; }).join('\n'),

@@ -61,7 +61,7 @@ function harness(feeds, status, path = PATH, timers, now) {
   };
   let nextId = 1;
   const api = {
-    messages, urls, sockets,
+    messages, urls, sockets, self,
     load: (live, start) => self.onmessage({ data: { cmd: 'load', path, token: 'tok', live: !!live, start } }),
     loaded: () => waitFor((m) => m.type === 'loaded' || m.type === 'error'),
     stop: () => self.onmessage({ data: { cmd: 'stop' } }),
@@ -1026,4 +1026,46 @@ test('a live feed F1 refused for a while says with which HTTP status once it is 
   ws.onmessage({ data: frame({ type: 3, invocationId: '1', result: { SessionInfo: { Path: '2026/x/', Type: 'Practice' } } }) });
   await w.settle();
   assert.deepEqual(w.messages.filter((m) => m.type === 'diag').map((m) => [m.category, m.status, m.reconnect]), [['http', 403, 'reconnected']]);
+});
+
+test('a session left while its archive loads fetches nothing more, and none of the next session\'s files (Codex review)', async () => {
+  const messages = [], urls = [];
+  let releaseFirst;
+  const first = new Promise((r) => { releaseFirst = r; });
+  const feeds = base();
+  const fetch = async (url) => {
+    urls.push(url);
+    if (urls.length === 1) await first;   // session A's first file is slow
+    const feed = (/([A-Za-z]+)\.jsonStream$/.exec(url) || [])[1];
+    return feeds[feed] != null ? { ok: true, status: 200, text: async () => feeds[feed] } : { ok: false, status: 404, text: async () => '' };
+  };
+  const self = { postMessage: (m) => messages.push(JSON.parse(JSON.stringify(m))) };
+  const context = vm.createContext({ self, fetch, WebSocket: class {}, Date, setTimeout: () => ({}), clearTimeout: () => {},
+    setInterval: () => ({}), clearInterval: () => {} });
+  vm.runInContext(SOURCE, context);
+  self.onmessage({ data: { cmd: 'load', path: '2024/a/', token: 'tok', live: false } });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));   // A's first file is under way
+  self.onmessage({ data: { cmd: 'load', path: '2024/b/', token: 'tok', live: false } });
+  for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+  const bFiles = urls.filter((u) => u.includes('/2024/b/')).length;
+  releaseFirst();
+  for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(urls.filter((u) => u.includes('/2024/a/')).length, 1, 'A went on fetching');
+  assert.equal(urls.filter((u) => u.includes('/2024/b/')).length, bFiles, 'A\'s chain fetched B\'s files again');
+  assert.equal(messages.filter((m) => m.type === 'loaded').length, 1);
+});
+
+test('one query answers the tower\'s moment and the session clock\'s (it runs behind)', async () => {
+  const w = await loadedWorker({ ...base(),
+    ExtrapolatedClock: stream(line(10, { Remaining: '00:10:00', Extrapolating: true, Utc: iso(10) })) });
+  const both = (t, clockT) => {
+    w.messages.length = 0;
+    w.self.onmessage({ data: { cmd: 'query', id: 99, t, clockT } });
+    return w.messages.filter((m) => m.type === 'state' && m.id === 99)[0].state;
+  };
+  const later = w.ask(at(300)), earlier = w.ask(at(290));
+  assert.notEqual(later.remaining, earlier.remaining);
+  const s = both(at(300), at(290));
+  assert.deepEqual(s.standings, later.standings);
+  assert.deepEqual([s.remaining, s.part, s.beforeStart], [earlier.remaining, earlier.part, earlier.beforeStart]);
 });

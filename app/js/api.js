@@ -363,8 +363,10 @@ var F1Api = (function () {
         feeds: feeds, subs: subs, refused: !Object.keys(feeds).length,
         main: want ? (same && same.main) : (r.channelId != null ? String(r.channelId) : null) };
     }, function (e) {
-      // F1 answering no (Pro, or a rule this request doesn't meet) is kept 30 min; a block or a failure only briefly.
-      var answered = e && !e.blocked && e.data != null && e.status >= 400;
+      // F1 answering no (Pro, or a rule this request doesn't meet; its refusal comes as a 500 "Failed to evaluate stream
+      // rule") is kept 30 min; a block, a gateway or availability error (502-504: an outage, gone in minutes) or a
+      // failure only briefly (a 503 kept 4K off for 30 min: Codex review 2026-12-05).
+      var answered = e && !e.blocked && e.data != null && e.status >= 400 && !(e.status >= 502 && e.status <= 504);
       return { key: key, until: Date.now() + (answered ? TM_KEEP : 60 * 1000), streamType: '', feeds: {}, subs: {}, refused: true, main: null };
     }).then(function (t) {
       if (tmAsking[key] && tmAsking[key].promise === promise) delete tmAsking[key];
