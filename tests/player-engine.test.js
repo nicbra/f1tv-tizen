@@ -1852,3 +1852,32 @@ test('the screensaver follows the picture on Shaka too: a video the TV paused it
   aMinute();
   assert.equal(saver.last(), 'on', 'a start whose picture never moves allows it');
 });
+
+test('the archive\'s old races on AVPlay: two-letter codes, "zxx" and "cfx" are the app\'s languages, each plays when chosen (#8)', async () => {
+  // F1's 2008 Canadian GP: FX (track sound, the default), Spanish, German, English, as AVPlay lists them.
+  const track = (index, language) => ({ type: 'AUDIO', index, extra_info: JSON.stringify({ language, channels: '2', bit_rate: '123686' }) });
+  const av = fakeAvPlay();
+  let playing = 1;
+  av.getTotalTrackInfo = () => [track(1, 'zxx'), track(2, 'es'), track(3, 'de'), track(4, 'en')];
+  av.getCurrentStreamInfo = () => [track(playing, ['', 'zxx', 'es', 'de', 'en'][playing])];
+  av.setSelectTrack = (type, i) => { if (type === 'AUDIO') playing = i; };
+  const P = await player(av);
+  await P.load({ url: 'https://ott-video-fer-cf.formula1.com/archive/2008/index.m3u8', licenseUrl: '', multiFeed: false, info: { dynamic: false } }, null);
+  assert.deepEqual(Array.from(P.tracks().audio, (a) => a.lang), ['fx', 'spa', 'deu', 'eng']);
+  for (const [want, lang] of [['eng', 'eng'], ['fx', 'fx'], ['deu', 'deu'], ['spa', 'spa']]) {
+    P.setAudio(want);
+    assert.equal(P.playingAudio(), lang, want);
+  }
+  // The DASH ones (2007 Australia on the TV, 2026-12-05): English as "eng", the track sound as "cfx".
+  const dash = fakeAvPlay();
+  let on = 1;
+  dash.getTotalTrackInfo = () => [track(1, 'eng'), track(2, 'cfx')];
+  dash.getCurrentStreamInfo = () => [track(on, ['', 'eng', 'cfx'][on])];
+  dash.setSelectTrack = (type, i) => { if (type === 'AUDIO') on = i; };
+  const Q = await player(dash);
+  await Q.load({ url: 'https://ott-video-fer-cf.formula1.com/archive/2007/index.mpd', licenseUrl: '', multiFeed: false, info: { dynamic: false } }, null);
+  assert.deepEqual(Array.from(Q.tracks().audio, (a) => a.lang), ['eng', 'fx']);
+  Q.setAudio('fx');
+  assert.equal(Q.playingAudio(), 'fx');
+});
+

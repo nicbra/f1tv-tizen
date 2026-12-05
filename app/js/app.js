@@ -4933,9 +4933,12 @@
     var audio = opts.audio;
     if (audio.length > 1) {
       // On an onboard (alone or as the multiview's sound) the choice is the onboard's own (team radio by default).
+      // What plays, where the player can tell: a choice the TV didn't take shows as what it plays instead (#8: "En"
+      // shown while German played), and the viewer can choose again.
       deferredSetting('Commentary', audio, function () {
-        var want = Player.wantedAudio();
-        return audio.filter(function (l) { return Player.sameLang(l, want); })[0] || audio[0];
+        var on = Player.playingAudio(), want = Player.wantedAudio();
+        return (on && audio.filter(function (l) { return Player.sameLang(l, on); })[0]) ||
+          audio.filter(function (l) { return Player.sameLang(l, want); })[0] || audio[0];
       }, function (cur) { return LANG_NAMES[cur] || cur; }, function (next) {
         Settings.set(Player.audioSetting(), next);
         Player.setAudio(next);

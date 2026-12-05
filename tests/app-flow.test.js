@@ -393,6 +393,8 @@ async function boot(options = {}) {
     // As player.js: an onboard's sound has a setting of its own (team radio by default).
     audioSetting: () => (player.current && player.current.onboardSound ? 'onboardAudio' : 'audio'),
     wantedAudio: () => context.Settings.get(player.audioSetting()),
+    // player.soundPlaying: the language the engine says plays (null: it doesn't say).
+    playingAudio: () => (player.engine ? player.soundPlaying || null : null),
     sameLang(a, b) { const l3 = { en: 'eng', de: 'deu', fr: 'fra', tea: 'teamradio' }; return !!a && !!b && (l3[a] || a) === (l3[b] || b); },
     on(name, fn) { if (options.bootThrows) throw Error('broken synchronous boot'); player.listeners[name] = fn; }
   };
@@ -1378,6 +1380,20 @@ test('holding DOWN in watch options steps two feeds a repeat after five repeats;
   await hold('UP', false);
   await hold('UP', true);
   assert.equal(at(), was - 2);
+});
+
+test('the Commentary row shows the sound that plays, also when the TV didn\'t take the one chosen (#8)', async () => {
+  const app = await boot();
+  await play(app, 'Race');
+  app.player.trackList = { audio: [{ lang: 'fx' }, { lang: 'deu' }, { lang: 'eng' }], text: [] };
+  app.player.soundPlaying = 'deu';   // English chosen, German playing
+  await app.press('UP');
+  const rows = app.$('panel-list').children.map((e) => e.textContent);
+  assert.ok(rows.includes('Commentary‹ Deutsch ›'), rows.join(' / '));
+  await app.press('BACK');
+  app.player.soundPlaying = 'fx';
+  await app.press('UP');
+  assert.ok(app.$('panel-list').children.map((e) => e.textContent).includes('Commentary‹ Track sound only ›'));
 });
 
 test('watch options change commentary and subtitles, and pick a feed', async () => {

@@ -19,8 +19,10 @@ var Player = (function () {
   function errorInfo(e) { return Failure.info(e); }
 
   // Shaka reports two-letter languages, AVPlay three-letter ones; settings may hold either. Team radio
-  // is "tea" in the replays' HLS and "teamradio" on AVPlay.
-  var LANG3 = { en: 'eng', de: 'deu', fr: 'fra', nl: 'nld', pt: 'por', ja: 'jpn', es: 'spa', it: 'ita', tea: 'teamradio' };
+  // is "tea" in the replays' HLS and "teamradio" on AVPlay. The archive's 2001-2009 races (two-letter codes there too)
+  // call the track sound "zxx" ("FX", "No linguistic content") in HLS and "cfx" ("FX") in DASH (25 of 69 races of
+  // 2001/2007/2008/2009, e.g. 2007 Australia: "eng" and "cfx"), the newer streams "fx" (#8).
+  var LANG3 = { en: 'eng', de: 'deu', fr: 'fra', nl: 'nld', pt: 'por', ja: 'jpn', es: 'spa', it: 'ita', tea: 'teamradio', zxx: 'fx', cfx: 'fx' };
   function lang3(l) { return LANG3[l] || l; }
   function sameLang(a, b) { return !!a && !!b && lang3(a) === lang3(b); }
   /**
@@ -1061,6 +1063,13 @@ var Player = (function () {
       setGridRect: setGridRect,
       tracks: tracks,
       setAudio: function (l) { selectAudio(P(), l); },
+      /** The language of the sound playing: the active variant's (null before one plays). */
+      playingAudio: function () {
+        try {
+          var t = P().getVariantTracks().filter(function (x) { return x.active; })[0];
+          return t && t.language ? lang3(t.language) : null;
+        } catch (e) { return null; }
+      },
       /** Channels of the audio playing (2, or 6 for F1's 5.1 AC-3), or null before a variant is chosen. */
       audioChannels: function () {
         var a = P().getVariantTracks().filter(function (t) { return t.active; })[0];
@@ -1702,11 +1711,22 @@ var Player = (function () {
       paused: function () { return isPaused; },
       play: function () { try { av.play(); } catch (e) { /* not ready: ensurePlaying retries */ } isPaused = false; },
       pause: function () { try { av.pause(); } catch (e) { /* not ready yet */ } isPaused = true; },
-      // One entry per language (a 5.1 and a stereo commentary in one language are one choice, as on Shaka).
+      // One entry per language (a 5.1 and a stereo commentary in one language are one choice, as on Shaka), in the
+      // app's codes like Shaka's: AVPlay passes the stream's own ("en", "zxx" in the archive's old races, #8).
       tracks: function () {
         var list = trackList(), seen = {};
-        list.audio = list.audio.filter(function (a) { var k = lang3(a.lang); if (seen[k]) return false; seen[k] = true; return true; });
+        list.audio = list.audio.filter(function (a) { var k = lang3(a.lang); if (seen[k]) return false; seen[k] = true; return true; })
+          .map(function (a) { return { index: a.index, lang: lang3(a.lang), channels: a.channels, bitrate: a.bitrate }; });
+        list.text = list.text.map(function (t) { return { index: t.index, lang: lang3(t.lang) }; });
         return list;
+      },
+      /** The language of the sound playing, as AVPlay reports it (null where it doesn't). */
+      playingAudio: function () {
+        try {
+          var t = av.getCurrentStreamInfo().filter(function (x) { return x.type === 'AUDIO'; })[0];
+          var l = t && JSON.parse(t.extra_info || '{}').language;
+          return l ? lang3(l) : null;
+        } catch (e) { return null; }
       },
       setGridRect: setGridRect,
       setAudio: selectAudio,
@@ -2054,6 +2074,8 @@ var Player = (function () {
     /** The setting the Commentary choice belongs to for what plays now, and its value. */
     audioSetting: function () { return current && current.onboardSound ? 'onboardAudio' : 'audio'; },
     wantedAudio: function () { return wantedAudio(current); },
+    /** The language of the sound actually playing, where the engine tells (the Commentary row shows it), else null. */
+    playingAudio: proxy('playingAudio', null),
     sameLang: sameLang,
     /** Audio channels playing, where the engine tells: 2, 6, ...; null otherwise. Asked every 500 ms by the player bar: kept 2 s. */
     audioChannels: function () {
